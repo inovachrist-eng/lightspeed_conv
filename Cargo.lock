@@ -2972,7 +2972,7 @@ dependencies = [
  "clap",
  "libc",
  "lightspeed-protocol",
- "linfa",
+ "linfa 0.8.1",
  "linfa-linear",
  "ndarray",
  "pcap",
@@ -3083,6 +3083,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "linfa"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbefe292bc39006d84c4c3a14fa157eedc9ace8f9b053a4b43229e9691debd75"
+dependencies = [
+ "approx",
+ "ndarray",
+ "num-traits",
+ "rand 0.8.8",
+ "sprs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "linfa-linalg"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3095,13 +3109,13 @@ dependencies = [
 
 [[package]]
 name = "linfa-linear"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52ca593414e4cb3d403606f24084755c368eca269791906870ec8f63563d1205"
+checksum = "f4ff73694b1739c5b85866d1335b73cc70ee9045133cba92df6f217e697c04b9"
 dependencies = [
  "argmin",
  "argmin-math",
- "linfa",
+ "linfa 0.9.0",
  "linfa-linalg",
  "ndarray",
  "num-traits",
