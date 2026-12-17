@@ -779,6 +779,9 @@ async fn main() -> anyhow::Result<()> {
             control_port: config.proxy.quic_port,
             forced_server,
             logs_base: std::path::PathBuf::from(&config.logging.base_dir),
+            multipath: cli.xbox_multipath,
+            adaptive_fec: true,
+            dscp_ef: true,
         };
         interceptor::xbox_gateway::run_xbox_gateway(&gw_cfg)?;
         return Ok(());

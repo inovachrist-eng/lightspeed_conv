@@ -147,6 +147,10 @@ pub struct Cli {
     #[arg(long, value_name = "IP")]
     pub gateway_ip: Option<std::net::Ipv4Addr>,
 
+    /// Enable 2-relay active multipath with fastest-arrival deduplication in --xbox-gateway mode.
+    #[arg(long, default_value_t = false)]
+    pub xbox_multipath: bool,
+
     /// Export local application and network JSONL logs into a single JSON bundle at PATH.
     #[arg(long, value_name = "PATH")]
     pub export_logs: Option<String>,
