@@ -719,7 +719,11 @@ async fn main() -> anyhow::Result<()> {
             interceptor::forward_sniff::build_forward_sniff_filter(host_ip, cli.sniff_if_idx);
         println!("Xbox/ICS passive capture (WinDivert NetworkForward SNIFF — read-only)");
         println!("  Host IP   : {host_ip}");
-        println!("  Duration  : {} s", cli.sniff_seconds);
+        if cli.sniff_seconds == 0 {
+            println!("  Duration  : indefinite (press Ctrl+C to stop)");
+        } else {
+            println!("  Duration  : {} s", cli.sniff_seconds);
+        }
         println!("  Filter    : {filter}");
         let summaries = interceptor::forward_sniff::run_forward_sniff(&sniff_cfg)?;
         println!("Observed {} flows:", summaries.len());

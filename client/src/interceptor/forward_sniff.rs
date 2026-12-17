@@ -287,24 +287,53 @@ pub fn run_forward_sniff(config: &ForwardSniffConfig) -> anyhow::Result<Vec<Flow
     );
 
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_timer = Arc::clone(&stop);
-    let handle_timer = Arc::clone(&handle);
-    let duration = Duration::from_secs(config.duration_secs.max(1));
 
-    let timer_thread = std::thread::spawn(move || {
-        std::thread::sleep(duration);
-        stop_timer.store(true, Ordering::Relaxed);
-        let _ = handle_timer.shutdown(WinDivertShutdownMode::Recv);
-    });
+    // Graceful Ctrl+C shutdown so indefinite mode flushes JSONL cleanly.
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let stop_sig = Arc::clone(&stop);
+        let handle_sig = Arc::clone(&handle);
+        rt.spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                stop_sig.store(true, Ordering::Relaxed);
+                let _ = handle_sig.shutdown(WinDivertShutdownMode::Recv);
+            }
+        });
+    }
+
+    let timer_thread = if config.duration_secs > 0 {
+        let stop_timer = Arc::clone(&stop);
+        let handle_timer = Arc::clone(&handle);
+        let duration = Duration::from_secs(config.duration_secs);
+        Some(std::thread::spawn(move || {
+            std::thread::sleep(duration);
+            stop_timer.store(true, Ordering::Relaxed);
+            let _ = handle_timer.shutdown(WinDivertShutdownMode::Recv);
+        }))
+    } else {
+        None
+    };
 
     let mut agg = FlowAggregator::new(config.host_ip);
     let mut buf = vec![0u8; 65535];
+    let mut last_report = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
         match handle.recv(&mut buf) {
             Ok((len, _addr)) => {
+                let now = Instant::now();
                 if let Some(meta) = parse_ipv4_packet_meta(&buf[..len]) {
-                    agg.observe(meta, Instant::now());
+                    agg.observe(meta, now);
+                }
+                if now.saturating_duration_since(last_report) >= Duration::from_secs(10) {
+                    last_report = now;
+                    let top = agg.summarize();
+                    println!("[live] {} flows observed (top 5):", top.len());
+                    for s in top.iter().take(5) {
+                        println!(
+                            "  {:?} {} -> {} | pkts={} pps={:.1} avg={}B class={:?}",
+                            s.proto, s.src, s.dst, s.packets, s.pps, s.avg_payload as u64, s.class
+                        );
+                    }
                 }
             }
             Err(_) => break,
@@ -312,7 +341,9 @@ pub fn run_forward_sniff(config: &ForwardSniffConfig) -> anyhow::Result<Vec<Flow
     }
 
     let _ = handle.close();
-    let _ = timer_thread.join();
+    if let Some(t) = timer_thread {
+        let _ = t.join();
+    }
 
     let summaries = agg.summarize();
     if let Some(ref path) = config.output_jsonl {

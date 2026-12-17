@@ -127,8 +127,8 @@ pub struct Cli {
     #[arg(long, value_name = "IP")]
     pub xbox_ip: Option<std::net::Ipv4Addr>,
 
-    /// Duration in seconds for --xbox-sniff passive capture (default: 30).
-    #[arg(long, default_value_t = 30)]
+    /// Duration in seconds for --xbox-sniff passive capture (0 = indefinite until Ctrl+C).
+    #[arg(long, default_value_t = 0)]
     pub sniff_seconds: u64,
 
     /// Optional Windows interface index (ifIdx) for --xbox-sniff.
