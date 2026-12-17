@@ -64,7 +64,7 @@ image = { version = "0.25", default-features = false, features = ["png", "ico"] 
 # Windows-only: the real system tray (tray-icon). WinDivert is reached through
 # `lightspeed-client`; the GUI does not link the high-level wrapper directly.
 [target.'cfg(windows)'.dependencies]
-tray-icon = "0.26.1"
+tray-icon = "0.28.0"
 
 # Override lightspeed-client features on Windows
 [target.'cfg(windows)'.dependencies.lightspeed-client]
