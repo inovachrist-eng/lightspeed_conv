@@ -18,6 +18,7 @@ mod error;
 mod games;
 mod interceptor;
 mod latency;
+mod logging;
 mod ml;
 mod modes;
 mod paths;

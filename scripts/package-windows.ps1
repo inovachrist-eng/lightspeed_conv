@@ -30,7 +30,8 @@ if (-not $CommitSha) { $CommitSha = "unknown" }
 $BuildDateUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 
 $StageRoot = Join-Path $RepoRoot $OutputDir
-$PkgDir = Join-Path $StageRoot "LightSpeed-Windows"
+$PkgDir = Join-Path $StageRoot "stage\LightSpeed-Windows"
+$LiveDir = Join-Path $StageRoot "LightSpeed-Windows"
 $ZipName = "LightSpeed-Windows-v$Version-x86_64.zip"
 $ZipPath = Join-Path $StageRoot $ZipName
 $ShaPath = Join-Path $StageRoot "SHA256SUMS.txt"
@@ -92,6 +93,11 @@ target=x86_64-pc-windows-msvc
 
 # Compress portable ZIP
 Compress-Archive -Path $PkgDir -DestinationPath $ZipPath -CompressionLevel Optimal
+
+# Update live local folder in-place (preserves config/, logs/, and loaded WinDivert64.sys)
+New-Item -ItemType Directory -Force -Path $LiveDir | Out-Null
+Copy-Item (Join-Path $PkgDir "lightspeed.exe") (Join-Path $LiveDir "lightspeed.exe") -Force
+Copy-Item (Join-Path $PkgDir "VERSION.txt") (Join-Path $LiveDir "VERSION.txt") -Force
 
 # Generate SHA-256 checksum
 $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
