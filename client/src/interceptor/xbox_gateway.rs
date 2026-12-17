@@ -1,15 +1,18 @@
-//! Active, fail-open Windows ICS Gateway v3 for Xbox (`WinDivertLayer::Forward`).
+//! Active, fail-open Windows ICS Gateway v4 for Xbox (`WinDivertLayer::Forward`).
 //!
-//! Improvements in v3:
-//! - **Adaptive XOR FEC** (`FecEncoder` + `AdaptiveFec`, K=4, 0% overhead on clean link,
-//!   auto-enabled on loss/degradation).
-//! - **2-Relay Active Multipath** (`--xbox-multipath`) with fastest-arrival FNV-1a
-//!   deduplication (`DedupRing`, 250 ms window).
-//! - **DSCP EF (46)** priority marking on the tunnel UDP socket (Wi-Fi WMM priority).
-//! - **Top-2 auto-selection** across all 8 community relays + per-relay `path_token`
-//!   + 5 s keepalive RTT + 10 s windowed starvation fail-open + full `logs/network/` telemetry.
+//! Improvements in v4 (from live v3 telemetry analysis):
+//! - **Hot-Standby 2-Relay Failover** (replaces simultaneous dual-IP multipath,
+//!   which caused 2x replies and anti-spoof rejection on Fortnite Match 2).
+//!   Only ONE relay carries gameplay traffic at a time; the standby relay stays
+//!   warm via QUIC + 5s keepalives for instant failover.
+//! - **5-minute `(relay, server)` starvation blacklist** prevents `40/0` re-lock loops.
+//! - **Per-sequence `KeepaliveTracker`** measures exact `pri_rtt_ms` and `sec_rtt_ms`
+//!   separately without cross-relay timestamp collisions.
+//! - **Clean Adaptive XOR FEC** (only fed when `w_in > 0 && !starved`).
+//! - **Inbound IAT P95 & Stall tracking** (`in_iat_p95_ms`, `in_wStalls`) on
+//!   tunneled replies injected to the Xbox.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -34,9 +37,9 @@ pub struct XboxGatewayConfig {
     pub forced_server: Option<SocketAddrV4>,
     /// Base directory for dual-stream `logs/application/` and `logs/network/`.
     pub logs_base: PathBuf,
-    /// Duplicate outbound game packets across top 2 relays and deduplicate fastest reply.
+    /// Keep a 2nd warm standby relay ready for instant hot-failover.
     pub multipath: bool,
-    /// Enable adaptive XOR FEC (0% overhead when clean, parity K=4 when loss appears).
+    /// Enable adaptive XOR FEC (0% overhead when clean, parity K=4 on real loss).
     pub adaptive_fec: bool,
     /// Stamp DSCP EF (46) on tunnel UDP socket for Wi-Fi WMM priority.
     pub dscp_ef: bool,
@@ -45,70 +48,53 @@ pub struct XboxGatewayConfig {
 /// Per-packet routing decision for the Xbox gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewayDecision {
-    /// Drop original forwarded packet and send payload through the LightSpeed relay(s).
+    /// Drop original forwarded packet and send payload through the active relay.
     Tunnel(SocketAddrV4),
     /// Re-inject original packet unchanged on native Windows ICS (fail-open).
     ReinjectDirect,
 }
 
-/// Fast, zero-allocation FNV-1a 64-bit fingerprint for multipath reply deduplication.
-pub fn packet_fingerprint(src: SocketAddrV4, dst_port: u16, payload: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in src.ip().octets() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    for b in src.port().to_be_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    for b in dst_port.to_be_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    for &b in payload {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+/// Tracks in-flight keepalive timestamps keyed by `(seq, relay_addr)` for exact per-relay RTT.
+pub struct KeepaliveTracker {
+    slots: VecDeque<(u16, SocketAddrV4, Instant)>,
 }
 
-/// Bounded 256-entry deduplication ring for 2-relay multipath replies (250 ms window).
-pub struct DedupRing {
-    entries: VecDeque<(u64, Instant)>,
-    window: Duration,
-}
-
-impl DedupRing {
-    pub fn new(window: Duration) -> Self {
+impl KeepaliveTracker {
+    pub fn new() -> Self {
         Self {
-            entries: VecDeque::with_capacity(256),
-            window,
+            slots: VecDeque::with_capacity(16),
         }
     }
 
-    /// Returns `true` if `key` was already seen within `self.window` (duplicate from slower relay).
-    pub fn is_duplicate(&mut self, key: u64, now: Instant) -> bool {
-        while let Some(&(_, ts)) = self.entries.front() {
-            if now.saturating_duration_since(ts) > self.window {
-                self.entries.pop_front();
-            } else {
-                break;
-            }
+    pub fn record_sent(&mut self, seq: u16, relay: SocketAddrV4, now: Instant) {
+        if self.slots.len() >= 16 {
+            self.slots.pop_front();
         }
-        if self.entries.iter().any(|&(k, _)| k == key) {
-            return true;
-        }
-        if self.entries.len() >= 256 {
-            self.entries.pop_front();
-        }
-        self.entries.push_back((key, now));
-        false
+        self.slots.push_back((seq, relay, now));
+    }
+
+    /// Match an inbound keepalive reply by sequence number, returning `(relay, rtt_us)`.
+    pub fn match_reply(&mut self, seq: u16, now: Instant) -> Option<(SocketAddrV4, u64)> {
+        let pos = self.slots.iter().position(|&(s, _, _)| s == seq)?;
+        let (_, relay, sent_at) = self.slots.remove(pos)?;
+        Some((
+            relay,
+            now.saturating_duration_since(sent_at).as_micros() as u64,
+        ))
     }
 }
 
-/// Pure, unit-testable state machine controlling which Xbox flow is tunneled.
+impl Default for KeepaliveTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Pure, unit-testable state machine controlling which Xbox flow is tunneled,
+/// with a 5-minute `(relay, server)` starvation blacklist to prevent re-lock loops.
 pub struct XboxGatewayState {
+    active_relay: SocketAddrV4,
+    standby_relay: Option<SocketAddrV4>,
     locked_server: Option<SocketAddrV4>,
     last_locked_activity: Option<Instant>,
     tunneled_out: u64,
@@ -117,11 +103,19 @@ pub struct XboxGatewayState {
     window_in: u64,
     starved_bypass: bool,
     idle_unlock: Duration,
+    blacklist_ttl: Duration,
+    starved_pairs: HashMap<(SocketAddrV4, SocketAddrV4), Instant>,
 }
 
 impl XboxGatewayState {
-    pub fn new(forced_server: Option<SocketAddrV4>) -> Self {
+    pub fn new(
+        active_relay: SocketAddrV4,
+        standby_relay: Option<SocketAddrV4>,
+        forced_server: Option<SocketAddrV4>,
+    ) -> Self {
         Self {
+            active_relay,
+            standby_relay,
             locked_server: forced_server,
             last_locked_activity: forced_server.map(|_| Instant::now()),
             tunneled_out: 0,
@@ -130,7 +124,13 @@ impl XboxGatewayState {
             window_in: 0,
             starved_bypass: false,
             idle_unlock: Duration::from_secs(15),
+            blacklist_ttl: Duration::from_secs(300),
+            starved_pairs: HashMap::new(),
         }
+    }
+
+    pub fn active_relay(&self) -> SocketAddrV4 {
+        self.active_relay
     }
 
     pub fn locked_server(&self) -> Option<SocketAddrV4> {
@@ -141,21 +141,50 @@ impl XboxGatewayState {
         self.starved_bypass
     }
 
+    pub fn is_pair_starved(&self, relay: SocketAddrV4, server: SocketAddrV4, now: Instant) -> bool {
+        self.starved_pairs
+            .get(&(relay, server))
+            .map(|&t| now.saturating_duration_since(t) < self.blacklist_ttl)
+            .unwrap_or(false)
+    }
+
     pub fn record_relay_reply(&mut self) {
         self.tunneled_in += 1;
         self.window_in += 1;
         self.starved_bypass = false;
     }
 
+    /// Blacklist `(active_relay, server)` and hot-failover to `standby_relay` if available and clean.
+    fn trigger_starvation_or_failover(&mut self, server: SocketAddrV4, now: Instant) {
+        self.starved_pairs.insert((self.active_relay, server), now);
+        if let Some(sec) = self.standby_relay {
+            if !self.is_pair_starved(sec, server, now) {
+                let prev = self.active_relay;
+                self.active_relay = sec;
+                self.standby_relay = Some(prev);
+                self.tunneled_out = 0;
+                self.tunneled_in = 0;
+                self.window_out = 0;
+                self.window_in = 0;
+                self.starved_bypass = false;
+                return;
+            }
+        }
+        self.starved_bypass = true;
+    }
+
     /// Evaluate the 10-second window for mid-match relay starvation and reset window counters.
-    /// Returns `(window_out, window_in, triggered_bypass)`.
-    pub fn evaluate_window(&mut self) -> (u64, u64, bool) {
+    pub fn evaluate_window(&mut self, now: Instant) -> (u64, u64, bool) {
         let w_out = self.window_out;
         let w_in = self.window_in;
         self.window_out = 0;
         self.window_in = 0;
         if w_out >= 50 && w_in == 0 {
-            self.starved_bypass = true;
+            if let Some(srv) = self.locked_server {
+                self.trigger_starvation_or_failover(srv, now);
+            } else {
+                self.starved_bypass = true;
+            }
             return (w_out, w_in, true);
         }
         (w_out, w_in, false)
@@ -175,8 +204,20 @@ impl XboxGatewayState {
         }
         if self.locked_server.is_none() {
             if let Some(srv) = candidate {
-                self.locked_server = Some(srv);
-                self.last_locked_activity = Some(now);
+                if !self.is_pair_starved(self.active_relay, srv, now) {
+                    self.locked_server = Some(srv);
+                    self.last_locked_activity = Some(now);
+                    self.starved_bypass = false;
+                } else if let Some(sec) = self.standby_relay {
+                    if !self.is_pair_starved(sec, srv, now) {
+                        let prev = self.active_relay;
+                        self.active_relay = sec;
+                        self.standby_relay = Some(prev);
+                        self.locked_server = Some(srv);
+                        self.last_locked_activity = Some(now);
+                        self.starved_bypass = false;
+                    }
+                }
             }
         }
     }
@@ -195,7 +236,7 @@ impl XboxGatewayState {
             return GatewayDecision::ReinjectDirect;
         }
 
-        if self.starved_bypass {
+        if self.starved_bypass || self.is_pair_starved(self.active_relay, dst, now) {
             return GatewayDecision::ReinjectDirect;
         }
 
@@ -205,8 +246,10 @@ impl XboxGatewayState {
                 self.tunneled_out += 1;
                 self.window_out += 1;
                 if self.tunneled_out >= 40 && self.tunneled_in == 0 {
-                    self.starved_bypass = true;
-                    return GatewayDecision::ReinjectDirect;
+                    self.trigger_starvation_or_failover(locked, now);
+                    if self.starved_bypass {
+                        return GatewayDecision::ReinjectDirect;
+                    }
                 }
                 return GatewayDecision::Tunnel(locked);
             }
@@ -216,7 +259,7 @@ impl XboxGatewayState {
     }
 }
 
-/// Run the active fail-open Xbox/ICS gateway v3 on Windows (`WinDivertLayer::Forward`).
+/// Run the active fail-open Xbox/ICS gateway v4 on Windows (`WinDivertLayer::Forward`).
 #[cfg(all(target_os = "windows", feature = "windivert-redirect"))]
 pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
     use std::net::UdpSocket;
@@ -253,7 +296,7 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
     let net_logger =
         NetTelemetryLogger::new(&config.logs_base, session_id, true, 5 * 1024 * 1024, 10);
 
-    // 1. Discover & rank all 8 relays to pick primary + optional secondary (for --xbox-multipath)
+    // 1. Discover & rank all 8 relays concurrently (primary + warm standby)
     let rt = tokio::runtime::Handle::try_current()
         .map_err(|_| anyhow::anyhow!("tokio runtime required for relay discovery"))?;
     let mut ranked_relays: Vec<(SocketAddrV4, f64)> = Vec::new();
@@ -299,26 +342,22 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("No reachable LightSpeed relay found; pass --proxy"))?
     };
 
-    let secondary_relay: Option<SocketAddrV4> = if config.multipath {
-        ranked_relays
-            .iter()
-            .map(|(a, _)| *a)
-            .find(|&a| a != primary_relay)
-    } else {
-        None
-    };
+    let standby_relay: Option<SocketAddrV4> = ranked_relays
+        .iter()
+        .map(|(a, _)| *a)
+        .find(|&a| a != primary_relay);
 
     crate::session::set_current_proxy(primary_relay);
     #[cfg(feature = "quic")]
     {
         crate::quic::ensure_registration(primary_relay, config.control_port, 1492);
-        if let Some(sec) = secondary_relay {
+        if let Some(sec) = standby_relay {
             crate::quic::ensure_registration(sec, config.control_port, 1492);
         }
     }
 
     let mut relay_addrs = vec![*primary_relay.ip()];
-    if let Some(sec) = secondary_relay {
+    if let Some(sec) = standby_relay {
         relay_addrs.push(*sec.ip());
     }
 
@@ -329,26 +368,23 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
     };
     let filter = build_capture_filter(policy, &relay_addrs, None);
 
-    println!("Xbox/ICS Active Gateway v3 (WinDivertLayer::Forward — fail-open on Ctrl+C)");
-    println!("  Console IP   : {}", config.host_ip);
-    println!("  Xbox IfIdx   : {} (Ethernet)", config.xbox_if_idx);
-    println!("  Primary Relay: {primary_relay}");
-    if let Some(sec) = secondary_relay {
-        println!("  Multipath #2 : {sec} (fastest-arrival dedup enabled)");
+    println!("Xbox/ICS Active Gateway v4 (Hot-Standby — fail-open on Ctrl+C)");
+    println!("  Console IP    : {}", config.host_ip);
+    println!("  Xbox IfIdx    : {} (Ethernet)", config.xbox_if_idx);
+    println!("  Active Relay  : {primary_relay}");
+    if let Some(sec) = standby_relay {
+        println!("  Hot-Standby #2: {sec} (warm QUIC + keepalive failover)");
     }
     println!(
-        "  Features     : adaptive_fec={} | dscp_ef={} | multipath={}",
-        config.adaptive_fec,
-        config.dscp_ef,
-        secondary_relay.is_some()
+        "  Features      : adaptive_fec={} | dscp_ef={} | blacklist_ttl=300s",
+        config.adaptive_fec, config.dscp_ef
     );
-    println!("  Filter       : {filter}");
 
     app_logger.record(
         AppEventKind::AppStart,
         Some(&format!(
-            "xbox_gateway_v3 host={} primary={} secondary={:?} fec={} dscp={}",
-            config.host_ip, primary_relay, secondary_relay, config.adaptive_fec, config.dscp_ef
+            "xbox_gateway_v4 host={} active={} standby={:?} fec={} dscp={}",
+            config.host_ip, primary_relay, standby_relay, config.adaptive_fec, config.dscp_ef
         )),
         None,
     );
@@ -368,7 +404,6 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
     let _ = sock_ref.set_recv_buffer_size(512 * 1024);
     let _ = sock_ref.set_send_buffer_size(512 * 1024);
     if config.dscp_ef {
-        // DSCP EF (46) -> TOS 0xB8 (best-effort Wi-Fi WMM Voice/Real-Time priority)
         let _ = sock_ref.set_tos_v4(46 << 2);
     }
 
@@ -388,54 +423,70 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
         });
     }
 
-    let state = Arc::new(Mutex::new(XboxGatewayState::new(config.forced_server)));
+    let state = Arc::new(Mutex::new(XboxGatewayState::new(
+        primary_relay,
+        standby_relay,
+        config.forced_server,
+    )));
+    let ka_tracker = Arc::new(Mutex::new(KeepaliveTracker::new()));
     let tunneled_in_count = Arc::new(AtomicU64::new(0));
-    let dedup_dropped_count = Arc::new(AtomicU64::new(0));
-    let relay_rtt_us = Arc::new(AtomicU64::new(0));
-    let keepalive_sent_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let pri_rtt_us = Arc::new(AtomicU64::new(0));
+    let sec_rtt_us = Arc::new(AtomicU64::new(0));
+    let in_window_stalls = Arc::new(AtomicU64::new(0));
+    let in_iat_ring: Arc<Mutex<VecDeque<f64>>> = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
 
-    // Inbound relay -> Xbox Ethernet injection thread (with Multipath fastest-arrival dedup)
+    // Inbound relay -> Xbox Ethernet injection thread
     let stop_in = Arc::clone(&stop);
     let wd_inj_in = Arc::clone(&wd_inject);
     let state_in = Arc::clone(&state);
+    let ka_in = Arc::clone(&ka_tracker);
     let in_count_bg = Arc::clone(&tunneled_in_count);
-    let dedup_bg = Arc::clone(&dedup_dropped_count);
-    let rtt_bg = Arc::clone(&relay_rtt_us);
-    let ka_sent_bg = Arc::clone(&keepalive_sent_at);
+    let pri_rtt_bg = Arc::clone(&pri_rtt_us);
+    let sec_rtt_bg = Arc::clone(&sec_rtt_us);
+    let stalls_bg = Arc::clone(&in_window_stalls);
+    let iat_bg = Arc::clone(&in_iat_ring);
     let xbox_if = config.xbox_if_idx;
     let host_ip = config.host_ip;
-    let use_dedup = secondary_relay.is_some();
 
     let inbound_thread = std::thread::spawn(move || {
         let mut rbuf = [0u8; 2048];
-        let mut dedup = DedupRing::new(Duration::from_millis(250));
+        let mut last_game_pkt: Option<Instant> = None;
         while !stop_in.load(Ordering::Relaxed) {
             if let Ok((n, _from)) = udp_recv.recv_from(&mut rbuf) {
+                let now = Instant::now();
                 if let Ok((hdr, payload)) = TunnelHeader::decode_with_payload(&rbuf[..n]) {
                     if hdr.is_keepalive() {
-                        if let Ok(guard) = ka_sent_bg.lock() {
-                            if let Some(sent_at) = *guard {
-                                rtt_bg
-                                    .store(sent_at.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        if let Ok(mut tr) = ka_in.lock() {
+                            if let Some((relay, rtt_us)) = tr.match_reply(hdr.sequence, now) {
+                                if relay == primary_relay {
+                                    pri_rtt_bg.store(rtt_us, Ordering::Relaxed);
+                                } else {
+                                    sec_rtt_bg.store(rtt_us, Ordering::Relaxed);
+                                }
                             }
                         }
                         continue;
                     }
                     let src_srv = hdr.orig_src_addr();
-                    let dst_port = hdr.orig_dst_addr().port();
-                    if use_dedup {
-                        let fp = packet_fingerprint(src_srv, dst_port, payload);
-                        if dedup.is_duplicate(fp, Instant::now()) {
-                            dedup_bg.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                    }
-                    let dst_console = SocketAddrV4::new(host_ip, dst_port);
+                    let dst_console = SocketAddrV4::new(host_ip, hdr.orig_dst_addr().port());
                     let raw_pkt = build_ipv4_udp_with_checksum(src_srv, dst_console, payload);
                     let mut addr = WINDIVERT_ADDRESS::default();
                     addr.union_field.Network.interface_id = xbox_if;
                     if wd_inj_in.send(&raw_pkt, &addr).is_ok() {
                         in_count_bg.fetch_add(1, Ordering::Relaxed);
+                        if let Some(prev) = last_game_pkt {
+                            let gap_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+                            if gap_ms > 150.0 {
+                                stalls_bg.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if let Ok(mut ring) = iat_bg.lock() {
+                                if ring.len() >= 256 {
+                                    ring.pop_front();
+                                }
+                                ring.push_back(gap_ms);
+                            }
+                        }
+                        last_game_pkt = Some(now);
                         if let Ok(mut st) = state_in.lock() {
                             st.record_relay_reply();
                         }
@@ -453,6 +504,7 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
     });
     let mut buf = vec![0u8; 65535];
     let mut seq: u16 = 0;
+    let mut ka_seq: u16 = 1000;
     let mut last_log = Instant::now();
     let mut last_keepalive = Instant::now() - Duration::from_secs(5);
     let mut tunneled_out: u64 = 0;
@@ -467,17 +519,24 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_micros() as u32;
-            let ka_pri = TunnelHeader::keepalive(seq, ts_us)
+
+            ka_seq = ka_seq.wrapping_add(1);
+            let ka_pri = TunnelHeader::keepalive(ka_seq, ts_us)
                 .with_session_token(active_relay_token(primary_relay))
                 .encode_to_array();
-            if let Ok(mut guard) = keepalive_sent_at.lock() {
-                *guard = Some(now_ka);
+            if let Ok(mut tr) = ka_tracker.lock() {
+                tr.record_sent(ka_seq, primary_relay, now_ka);
             }
             let _ = udp_sock.send_to(&ka_pri, primary_relay);
-            if let Some(sec) = secondary_relay {
-                let ka_sec = TunnelHeader::keepalive(seq, ts_us)
+
+            if let Some(sec) = standby_relay {
+                ka_seq = ka_seq.wrapping_add(1);
+                let ka_sec = TunnelHeader::keepalive(ka_seq, ts_us)
                     .with_session_token(active_relay_token(sec))
                     .encode_to_array();
+                if let Ok(mut tr) = ka_tracker.lock() {
+                    tr.record_sent(ka_seq, sec, now_ka);
+                }
                 let _ = udp_sock.send_to(&ka_sec, sec);
             }
         }
@@ -512,10 +571,11 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
                     .and_then(|s| s.dst.parse::<SocketAddrV4>().ok());
 
                 let decision = if let Some((src, dst, payload)) = parse_ipv4_udp(&buf[..len]) {
-                    let dec = {
+                    let (dec, current_relay) = {
                         let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
                         st.update_lock(candidate, now);
-                        st.decide_outbound(dst, &relay_addrs, now)
+                        let d = st.decide_outbound(dst, &relay_addrs, now);
+                        (d, st.active_relay())
                     };
                     if matches!(dec, GatewayDecision::Tunnel(_)) {
                         seq = seq.wrapping_add(1);
@@ -523,7 +583,7 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_micros() as u32;
-                        let token_pri = active_relay_token(primary_relay);
+                        let token = active_relay_token(current_relay);
 
                         let sent_ok = if adaptive_fec.parity_ratio() > 0.0 {
                             let block_id = fec_enc.block_id();
@@ -534,9 +594,9 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
                             body.extend_from_slice(&fec_hdr);
                             body.extend_from_slice(payload);
                             let pkt = TunnelHeader::new_fec(seq, ts_us, src, dst)
-                                .with_session_token(token_pri)
+                                .with_session_token(token)
                                 .encode_with_payload(&body);
-                            let ok = udp_sock.send_to(&pkt, primary_relay).is_ok();
+                            let ok = udp_sock.send_to(&pkt, current_relay).is_ok();
                             if let Some(parity) = fec_enc.add_packet(payload) {
                                 seq = seq.wrapping_add(1);
                                 let p_hdr =
@@ -545,26 +605,19 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
                                 p_body.extend_from_slice(&p_hdr);
                                 p_body.extend_from_slice(&parity);
                                 let p_pkt = TunnelHeader::new_fec(seq, ts_us, src, dst)
-                                    .with_session_token(token_pri)
+                                    .with_session_token(token)
                                     .encode_with_payload(&p_body);
-                                if udp_sock.send_to(&p_pkt, primary_relay).is_ok() {
+                                if udp_sock.send_to(&p_pkt, current_relay).is_ok() {
                                     fec_parity_sent += 1;
                                 }
                             }
                             ok
                         } else {
                             let pkt = TunnelHeader::new(seq, ts_us, src, dst)
-                                .with_session_token(token_pri)
+                                .with_session_token(token)
                                 .encode_with_payload(payload);
-                            udp_sock.send_to(&pkt, primary_relay).is_ok()
+                            udp_sock.send_to(&pkt, current_relay).is_ok()
                         };
-
-                        if let Some(sec) = secondary_relay {
-                            let pkt_sec = TunnelHeader::new(seq, ts_us, src, dst)
-                                .with_session_token(active_relay_token(sec))
-                                .encode_with_payload(payload);
-                            let _ = udp_sock.send_to(&pkt_sec, sec);
-                        }
 
                         if sent_ok {
                             tunneled_out += 1;
@@ -586,40 +639,59 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
 
                 if now.saturating_duration_since(last_log) >= Duration::from_secs(10) {
                     last_log = now;
-                    let (locked, starved, w_out, w_in) = {
+                    let (locked, active_r, starved, w_out, w_in) = {
                         let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
-                        let (wo, wi, _) = st.evaluate_window();
-                        (st.locked_server(), st.is_starved_bypass(), wo, wi)
+                        let (wo, wi, _) = st.evaluate_window(now);
+                        (
+                            st.locked_server(),
+                            st.active_relay(),
+                            st.is_starved_bypass(),
+                            wo,
+                            wi,
+                        )
                     };
                     let w_ratio = if w_out > 0 {
                         w_in as f64 / w_out as f64
                     } else {
                         0.0
                     };
-                    if w_out >= 30 {
+                    let w_stalls = in_window_stalls.swap(0, Ordering::Relaxed);
+                    let in_iat_p95 = {
+                        let ring = in_iat_ring.lock().unwrap_or_else(|p| p.into_inner());
+                        if ring.is_empty() {
+                            0.0
+                        } else {
+                            let mut s: Vec<f64> = ring.iter().copied().collect();
+                            s.sort_by(|a, b| a.total_cmp(b));
+                            let idx = ((0.95) * (s.len() - 1) as f64).round() as usize;
+                            s[idx.min(s.len() - 1)]
+                        }
+                    };
+
+                    // Feed AdaptiveFec ONLY on active bidirectional flows (never on starved bypass)
+                    if w_out >= 30 && w_in > 0 && !starved {
                         let est_loss_pct = ((1.0 - w_ratio).max(0.0) * 100.0).min(100.0);
-                        adaptive_fec.observe_sample(est_loss_pct, 0.0);
+                        adaptive_fec.observe_sample(est_loss_pct, in_iat_p95 as f32);
                     }
-                    let ka_rtt_ms = relay_rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
-                    let token_ok = active_relay_token(primary_relay) != 0;
-                    let dedup_drops = dedup_dropped_count.load(Ordering::Relaxed);
+
+                    let pri_ms = pri_rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
+                    let sec_ms = sec_rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
+                    let active_rtt_ms = if active_r == primary_relay {
+                        pri_ms
+                    } else {
+                        sec_ms
+                    };
+                    let token_ok = active_relay_token(active_r) != 0;
 
                     println!(
-                        "[gateway-v3] locked={:?} | wOut={} wIn={} ratio={:.0}% | kaRtt={:.1}ms token={} fecPkt={} dedup={} starved={}",
+                        "[gateway-v4] relay={active_r} locked={:?} | wOut={w_out} wIn={w_in} ratio={:.0}% | priRtt={pri_ms:.1}ms secRtt={sec_ms:.1}ms | inP95={in_iat_p95:.1}ms wStalls={w_stalls} fec={fec_parity_sent} starved={starved}",
                         locked,
-                        w_out,
-                        w_in,
-                        w_ratio * 100.0,
-                        ka_rtt_ms,
-                        token_ok,
-                        fec_parity_sent,
-                        dedup_drops,
-                        starved
+                        w_ratio * 100.0
                     );
 
                     app_logger.record(
                         AppEventKind::ResourceSample,
-                        Some("xbox_gateway_v3_tick"),
+                        Some("xbox_gateway_v4_tick"),
                         None,
                     );
                     net_logger.record(NetworkTelemetryRecord {
@@ -634,23 +706,23 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
                             .map(|l| l.ip().to_string())
                             .unwrap_or_else(|| "none".to_string()),
                         route_used: format!(
-                            "gateway-v3(pri={},sec={:?},wOut={},wIn={},ratio={:.2},fec={},dedup={},token={},starved={})",
-                            primary_relay, secondary_relay, w_out, w_in, w_ratio, fec_parity_sent, dedup_drops, token_ok, starved
+                            "gateway-v4(active={},priRtt={:.1},secRtt={:.1},wOut={},wIn={},ratio={:.2},inP95={:.1},wStalls={},fec={},token={},starved={})",
+                            active_r, pri_ms, sec_ms, w_out, w_in, w_ratio, in_iat_p95, w_stalls, fec_parity_sent, token_ok, starved
                         ),
                         protocol: "UDP".into(),
-                        rtt: if ka_rtt_ms > 0.0 {
+                        rtt: if active_rtt_ms > 0.0 {
                             Some(RttSummary {
-                                min_ms: ka_rtt_ms,
-                                avg_ms: ka_rtt_ms,
-                                median_ms: ka_rtt_ms,
-                                p90_ms: ka_rtt_ms,
-                                p95_ms: ka_rtt_ms,
-                                max_ms: ka_rtt_ms,
+                                min_ms: active_rtt_ms,
+                                avg_ms: active_rtt_ms,
+                                median_ms: active_rtt_ms,
+                                p90_ms: active_rtt_ms,
+                                p95_ms: active_rtt_ms,
+                                max_ms: active_rtt_ms,
                             })
                         } else {
                             None
                         },
-                        jitter_ms: 0.0,
+                        jitter_ms: in_iat_p95,
                         packet_loss_percent: 0.0,
                         test_duration_ms: 10_000,
                         packets_sent: w_out,
@@ -660,7 +732,7 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
                             RouteStatusLabel::Unstable
                         } else if w_out == 0 {
                             RouteStatusLabel::Stable
-                        } else if w_ratio >= 0.4 {
+                        } else if w_ratio >= 0.6 && w_stalls == 0 {
                             RouteStatusLabel::Optimal
                         } else if w_in > 0 {
                             RouteStatusLabel::Stable
@@ -682,9 +754,8 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
     app_logger.record(
         AppEventKind::AppStop,
         Some(&format!(
-            "xbox_gateway_v3_stop tunneled_out={tunneled_out} tunneled_in={} fec_parity={fec_parity_sent} dedup={} direct={reinjected_direct}",
-            tunneled_in_count.load(Ordering::Relaxed),
-            dedup_dropped_count.load(Ordering::Relaxed)
+            "xbox_gateway_v4_stop tunneled_out={tunneled_out} tunneled_in={} fec_parity={fec_parity_sent} direct={reinjected_direct}",
+            tunneled_in_count.load(Ordering::Relaxed)
         )),
         None,
     );
@@ -712,12 +783,11 @@ mod tests {
 
     #[test]
     fn excludes_xbox_live_teredo_dns_and_private_ips() {
-        let mut st = XboxGatewayState::new(Some(SocketAddrV4::new(
-            Ipv4Addr::new(18, 168, 53, 149),
-            9039,
-        )));
+        let pri = SocketAddrV4::new(Ipv4Addr::new(65, 20, 99, 61), 4434);
+        let srv = SocketAddrV4::new(Ipv4Addr::new(18, 168, 53, 149), 9039);
+        let mut st = XboxGatewayState::new(pri, None, Some(srv));
         let now = Instant::now();
-        let relays = [Ipv4Addr::new(95, 179, 164, 138)];
+        let relays = [*pri.ip()];
 
         assert_eq!(
             st.decide_outbound(
@@ -736,75 +806,60 @@ mod tests {
             GatewayDecision::ReinjectDirect
         );
         assert_eq!(
-            st.decide_outbound(
-                SocketAddrV4::new(Ipv4Addr::new(18, 168, 53, 149), 9039),
-                &relays,
-                now
-            ),
-            GatewayDecision::Tunnel(SocketAddrV4::new(Ipv4Addr::new(18, 168, 53, 149), 9039))
+            st.decide_outbound(srv, &relays, now),
+            GatewayDecision::Tunnel(srv)
         );
     }
 
     #[test]
-    fn starvation_guard_triggers_fail_open_after_40_unanswered() {
-        let srv = SocketAddrV4::new(Ipv4Addr::new(18, 168, 53, 149), 9039);
-        let mut st = XboxGatewayState::new(Some(srv));
-        let now = Instant::now();
-        for _ in 0..39 {
-            assert_eq!(
-                st.decide_outbound(srv, &[], now),
-                GatewayDecision::Tunnel(srv)
-            );
-        }
-        assert_eq!(
-            st.decide_outbound(srv, &[], now),
-            GatewayDecision::ReinjectDirect
-        );
-        assert!(st.is_starved_bypass());
-    }
-
-    #[test]
-    fn windowed_starvation_triggers_mid_match_and_resets_on_new_match() {
-        let srv1 = SocketAddrV4::new(Ipv4Addr::new(18, 168, 53, 149), 9039);
-        let srv2 = SocketAddrV4::new(Ipv4Addr::new(18, 168, 42, 133), 9032);
-        let mut st = XboxGatewayState::new(Some(srv1));
+    fn starvation_blacklists_pair_and_fails_over_to_standby_without_relock_loop() {
+        let pri = SocketAddrV4::new(Ipv4Addr::new(65, 20, 99, 61), 4434);
+        let sec = SocketAddrV4::new(Ipv4Addr::new(95, 179, 164, 138), 4434);
+        let srv = SocketAddrV4::new(Ipv4Addr::new(18, 170, 211, 115), 9033);
+        let mut st = XboxGatewayState::new(pri, Some(sec), Some(srv));
         let t0 = Instant::now();
 
-        for _ in 0..10 {
-            assert_eq!(
-                st.decide_outbound(srv1, &[], t0),
-                GatewayDecision::Tunnel(srv1)
-            );
-            st.record_relay_reply();
+        // 40 unanswered packets on primary -> blacklists (pri, srv) and hot-switches to sec!
+        for _ in 0..40 {
+            let _ = st.decide_outbound(srv, &[], t0);
         }
-        let (_, _, triggered) = st.evaluate_window();
-        assert!(!triggered);
-
-        for _ in 0..55 {
-            assert_eq!(
-                st.decide_outbound(srv1, &[], t0),
-                GatewayDecision::Tunnel(srv1)
-            );
-        }
-        let (wo, wi, triggered) = st.evaluate_window();
-        assert_eq!((wo, wi, triggered), (55, 0, true));
-        assert!(st.is_starved_bypass());
-
-        let t_next = t0 + Duration::from_secs(20);
-        st.update_lock(Some(srv2), t_next);
-        assert_eq!(st.locked_server(), Some(srv2));
+        assert!(st.is_pair_starved(pri, srv, t0));
+        assert_eq!(st.active_relay(), sec);
         assert!(!st.is_starved_bypass());
+
+        // 40 unanswered packets on standby too -> both blacklisted -> clean direct ICS bypass!
+        for _ in 0..40 {
+            let _ = st.decide_outbound(srv, &[], t0);
+        }
+        assert!(st.is_pair_starved(sec, srv, t0));
+        assert!(st.is_starved_bypass());
+
+        // 20 seconds later: idle unlock runs, but MUST NOT re-lock the blacklisted server!
+        let t_later = t0 + Duration::from_secs(20);
+        st.update_lock(Some(srv), t_later);
+        assert_eq!(st.locked_server(), None);
     }
 
     #[test]
-    fn dedup_ring_drops_fast_duplicate_and_allows_after_window() {
-        let mut ring = DedupRing::new(Duration::from_millis(250));
-        let srv = SocketAddrV4::new(Ipv4Addr::new(18, 168, 46, 171), 9073);
-        let fp = packet_fingerprint(srv, 58784, b"fortnite-frame-1");
+    fn keepalive_tracker_matches_exact_seq_per_relay() {
+        let pri = SocketAddrV4::new(Ipv4Addr::new(65, 20, 99, 61), 4434);
+        let sec = SocketAddrV4::new(Ipv4Addr::new(95, 179, 164, 138), 4434);
+        let mut tr = KeepaliveTracker::new();
         let t0 = Instant::now();
 
-        assert!(!ring.is_duplicate(fp, t0));
-        assert!(ring.is_duplicate(fp, t0 + Duration::from_millis(40)));
-        assert!(!ring.is_duplicate(fp, t0 + Duration::from_millis(300)));
+        tr.record_sent(1001, pri, t0);
+        tr.record_sent(1002, sec, t0 + Duration::from_millis(5));
+
+        let (r2, rtt2) = tr
+            .match_reply(1002, t0 + Duration::from_millis(125))
+            .unwrap();
+        assert_eq!(r2, sec);
+        assert!(rtt2 >= 119_000 && rtt2 <= 125_000);
+
+        let (r1, rtt1) = tr
+            .match_reply(1001, t0 + Duration::from_millis(95))
+            .unwrap();
+        assert_eq!(r1, pri);
+        assert!(rtt1 >= 94_000 && rtt1 <= 96_000);
     }
 }
