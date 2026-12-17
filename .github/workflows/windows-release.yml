@@ -68,7 +68,7 @@ jobs:
         run: .\scripts\package-windows.ps1
 
       - name: Upload Windows ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: LightSpeed-Windows-x86_64
           path: |
