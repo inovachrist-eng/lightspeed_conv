@@ -706,8 +706,10 @@ async fn main() -> anyhow::Result<()> {
     // ── --xbox-sniff (passive read-only NetworkForward capture) ───
     if cli.xbox_sniff {
         let host_ip = cli.xbox_ip.unwrap_or(Ipv4Addr::new(192, 168, 137, 32));
+        let gateway_ip = cli.gateway_ip.unwrap_or(Ipv4Addr::new(192, 168, 1, 1));
         let sniff_cfg = interceptor::forward_sniff::ForwardSniffConfig {
             host_ip,
+            gateway_ip,
             duration_secs: cli.sniff_seconds,
             if_idx: cli.sniff_if_idx,
             output_jsonl: Some(
@@ -761,7 +763,24 @@ async fn main() -> anyhow::Result<()> {
             println!("  [dry-run] No WinDivert handle opened.");
             return Ok(());
         }
-        println!("  Tip: run `--xbox-sniff --xbox-ip {xbox_ip}` first during a live Fortnite match to validate ICS NAT mapping before active redirection.");
+        let proxy_addr = match cli.proxy.as_deref() {
+            Some(p) => Some(parse_proxy_addr(p)?),
+            None => None,
+        };
+        let forced_server = match cli.game_server.as_deref() {
+            Some(s) => Some(parse_proxy_addr(s)?),
+            None => None,
+        };
+        let gw_cfg = interceptor::xbox_gateway::XboxGatewayConfig {
+            host_ip: xbox_ip,
+            xbox_if_idx: cli.xbox_if_idx,
+            gateway_ip: cli.gateway_ip.unwrap_or(Ipv4Addr::new(192, 168, 1, 1)),
+            proxy_addr,
+            control_port: config.proxy.quic_port,
+            forced_server,
+            logs_base: std::path::PathBuf::from(&config.logging.base_dir),
+        };
+        interceptor::xbox_gateway::run_xbox_gateway(&gw_cfg)?;
         return Ok(());
     }
 

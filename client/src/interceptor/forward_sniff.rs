@@ -40,6 +40,8 @@ const STALL_THRESHOLD_MS: f64 = 150.0;
 pub struct ForwardSniffConfig {
     /// IPv4 address of the console behind Windows ICS (e.g. `192.168.137.32`).
     pub host_ip: Ipv4Addr,
+    /// Local Wi-Fi router / uplink gateway IP (e.g. `192.168.1.1`) for isolating Wi-Fi vs ISP spikes.
+    pub gateway_ip: Ipv4Addr,
     /// Capture duration in seconds (`0` = indefinite until `Ctrl+C`).
     pub duration_secs: u64,
     /// Optional Windows interface index (`ifIdx`) to narrow the filter.
@@ -52,6 +54,7 @@ impl Default for ForwardSniffConfig {
     fn default() -> Self {
         Self {
             host_ip: Ipv4Addr::new(192, 168, 137, 32),
+            gateway_ip: Ipv4Addr::new(192, 168, 1, 1),
             duration_secs: 0,
             if_idx: None,
             output_jsonl: None,
@@ -184,6 +187,10 @@ pub struct FlowSummary {
     pub iat_p95_ms: f64,
     pub iat_max_ms: f64,
     pub stalls_gt_150ms: u64,
+    /// Packets arriving < 2 ms right after a > 150 ms stall (bufferbloat queueing signature).
+    pub burst_after_stall: u64,
+    /// Packets with payload >= 1350 bytes (MTU headroom warning).
+    pub near_mtu_packets: u64,
     pub first_seen_utc: String,
     pub last_seen_utc: String,
     pub class: FlowClass,
@@ -202,8 +209,11 @@ pub struct PairedGameFlow {
     pub in_iat_p95_ms: f64,
     pub in_max_gap_ms: f64,
     pub in_stalls_gt_150ms: u64,
+    pub in_window_stalls_gt_150ms: u64,
+    pub in_window_burst_after_stall: u64,
     pub in_ttl: u8,
     pub in_ttl_changes: u32,
+    pub active_recently: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -226,6 +236,11 @@ struct FlowAcc {
     iat_ms: VecDeque<f64>,
     iat_max_ms: f64,
     stalls_gt_150ms: u64,
+    window_stalls_gt_150ms: u64,
+    last_was_stall: bool,
+    burst_after_stall: u64,
+    window_burst_after_stall: u64,
+    near_mtu_packets: u64,
     first_seen: Instant,
     last_seen: Instant,
     first_seen_utc: String,
@@ -267,6 +282,11 @@ impl FlowAggregator {
                 iat_ms: VecDeque::with_capacity(IAT_RING_CAPACITY),
                 iat_max_ms: 0.0,
                 stalls_gt_150ms: 0,
+                window_stalls_gt_150ms: 0,
+                last_was_stall: false,
+                burst_after_stall: 0,
+                window_burst_after_stall: 0,
+                near_mtu_packets: 0,
                 first_seen: now,
                 last_seen: now,
                 first_seen_utc: utc.clone(),
@@ -285,11 +305,23 @@ impl FlowAggregator {
             }
             if gap_ms > STALL_THRESHOLD_MS {
                 entry.stalls_gt_150ms += 1;
+                entry.window_stalls_gt_150ms += 1;
+                entry.last_was_stall = true;
+            } else {
+                if entry.last_was_stall && gap_ms < 2.0 {
+                    entry.burst_after_stall += 1;
+                    entry.window_burst_after_stall += 1;
+                }
+                entry.last_was_stall = false;
             }
             if meta.ip_ttl != entry.last_ttl {
                 entry.ttl_changes += 1;
                 entry.last_ttl = meta.ip_ttl;
             }
+        }
+
+        if meta.payload_len >= 1350 {
+            entry.near_mtu_packets += 1;
         }
 
         entry.packets += 1;
@@ -348,6 +380,8 @@ impl FlowAggregator {
                     iat_p95_ms,
                     iat_max_ms: acc.iat_max_ms,
                     stalls_gt_150ms: acc.stalls_gt_150ms,
+                    burst_after_stall: acc.burst_after_stall,
+                    near_mtu_packets: acc.near_mtu_packets,
                     first_seen_utc: acc.first_seen_utc.clone(),
                     last_seen_utc: acc.last_seen_utc.clone(),
                     class,
@@ -358,9 +392,19 @@ impl FlowAggregator {
         out
     }
 
-    /// Pair outbound & inbound directions of `PrimaryGameUdp` flows to compute
-    /// `return_ratio` and inbound stutter metrics.
+    /// Reset per-10s window counters after logging a tick.
+    pub fn reset_window_counters(&mut self) {
+        for acc in self.flows.values_mut() {
+            acc.window_stalls_gt_150ms = 0;
+            acc.window_burst_after_stall = 0;
+        }
+    }
+
+    /// Pair outbound & inbound directions of `PrimaryGameUdp` flows, sorting
+    /// **recently active** flows (< 15 s) first so Match 2 replaces Match 1 automatically.
     pub fn pair_primary_flows(&self) -> Vec<PairedGameFlow> {
+        let now = Instant::now();
+        let active_cutoff = Duration::from_secs(15);
         let mut pairs: HashMap<(u16, SocketAddrV4), PairedGameFlow> = HashMap::new();
         for (id, acc) in &self.flows {
             if id.proto != IpProto::Udp {
@@ -384,6 +428,7 @@ impl FlowAggregator {
             {
                 continue;
             }
+            let is_recent = now.saturating_duration_since(acc.last_seen) <= active_cutoff;
             let entry = pairs
                 .entry((console_port, remote))
                 .or_insert(PairedGameFlow {
@@ -397,9 +442,13 @@ impl FlowAggregator {
                     in_iat_p95_ms: 0.0,
                     in_max_gap_ms: 0.0,
                     in_stalls_gt_150ms: 0,
+                    in_window_stalls_gt_150ms: 0,
+                    in_window_burst_after_stall: 0,
                     in_ttl: 0,
                     in_ttl_changes: 0,
+                    active_recently: false,
                 });
+            entry.active_recently |= is_recent;
             if is_outbound {
                 entry.out_packets = acc.packets;
                 entry.out_if_idx = acc.if_idx;
@@ -410,6 +459,8 @@ impl FlowAggregator {
                 entry.in_iat_p95_ms = p95;
                 entry.in_max_gap_ms = acc.iat_max_ms;
                 entry.in_stalls_gt_150ms = acc.stalls_gt_150ms;
+                entry.in_window_stalls_gt_150ms = acc.window_stalls_gt_150ms;
+                entry.in_window_burst_after_stall = acc.window_burst_after_stall;
                 entry.in_ttl = acc.last_ttl;
                 entry.in_ttl_changes = acc.ttl_changes;
             }
@@ -425,7 +476,11 @@ impl FlowAggregator {
                 p
             })
             .collect();
-        out.sort_by(|a, b| b.out_packets.cmp(&a.out_packets));
+        out.sort_by(|a, b| {
+            b.active_recently
+                .cmp(&a.active_recently)
+                .then_with(|| b.out_packets.cmp(&a.out_packets))
+        });
         out
     }
 }
@@ -601,11 +656,13 @@ pub fn run_forward_sniff(config: &ForwardSniffConfig) -> anyhow::Result<Vec<Flow
                     }
 
                     if let Some(primary) = paired.first() {
-                        let status = if primary.in_stalls_gt_150ms >= 5
+                        let status = if primary.in_window_stalls_gt_150ms >= 3
                             || primary.in_iat_p95_ms > 80.0
                         {
                             RouteStatusLabel::Unstable
-                        } else if primary.in_stalls_gt_150ms >= 1 || primary.in_iat_p95_ms > 50.0 {
+                        } else if primary.in_window_stalls_gt_150ms >= 1
+                            || primary.in_iat_p95_ms > 50.0
+                        {
                             RouteStatusLabel::Degraded
                         } else {
                             RouteStatusLabel::Stable
@@ -618,12 +675,14 @@ pub fn run_forward_sniff(config: &ForwardSniffConfig) -> anyhow::Result<Vec<Flow
                             destination: primary.remote.to_string(),
                             server_tested: primary.remote.ip().to_string(),
                             route_used: format!(
-                                "direct-ics(out_if={},in_if={},ttl={},dTTL={},ratio={:.2})",
+                                "direct-ics(out_if={},in_if={},ttl={},dTTL={},ratio={:.2},wStalls={},wBurst={})",
                                 primary.out_if_idx,
                                 primary.in_if_idx,
                                 primary.in_ttl,
                                 primary.in_ttl_changes,
-                                primary.return_ratio
+                                primary.return_ratio,
+                                primary.in_window_stalls_gt_150ms,
+                                primary.in_window_burst_after_stall
                             ),
                             protocol: "UDP".into(),
                             rtt: Some(RttSummary {
@@ -643,6 +702,7 @@ pub fn run_forward_sniff(config: &ForwardSniffConfig) -> anyhow::Result<Vec<Flow
                             route_status: status,
                             comparison: None,
                         });
+                        agg.reset_window_counters();
 
                         let should_probe = last_probe_at
                             .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(60))
@@ -651,9 +711,11 @@ pub fn run_forward_sniff(config: &ForwardSniffConfig) -> anyhow::Result<Vec<Flow
                             last_probe_at = Some(now);
                             if let Some(ref rt) = rt_handle {
                                 let server_ip = *primary.remote.ip();
+                                let gw_ip = config.gateway_ip;
                                 let net_log_bg = Arc::clone(&net_logger);
                                 rt.spawn(async move {
-                                    probe_and_log_direct_vs_relays(server_ip, net_log_bg).await;
+                                    probe_and_log_direct_vs_relays(server_ip, gw_ip, net_log_bg)
+                                        .await;
                                 });
                             }
                         }
@@ -690,31 +752,19 @@ pub fn run_forward_sniff(config: &ForwardSniffConfig) -> anyhow::Result<Vec<Flow
 }
 
 #[cfg(all(target_os = "windows", feature = "windivert-redirect"))]
-async fn probe_and_log_direct_vs_relays(
-    server_ip: Ipv4Addr,
-    net_logger: std::sync::Arc<crate::logging::NetTelemetryLogger>,
-) {
-    use crate::logging::{
-        BeforeAfterComparison, NetworkEventKind, NetworkTelemetryRecord, RouteStatusLabel,
-        RttSummary, SCHEMA_VERSION,
-    };
-    use crate::modes::proxy_probe::probe_single_proxy_stats;
-    use crate::route::scoring::{score_route, ScoringWeights};
-
-    // 1. Measure direct ICMP RTT to detected game server via Windows ping.exe
-    let direct_rtt_ms = tokio::task::spawn_blocking(move || {
+async fn ping_median_ms(ip: Ipv4Addr) -> Option<f64> {
+    tokio::task::spawn_blocking(move || {
         let output = crate::process::silent_command("ping")
-            .args(["-n", "5", "-w", "1000", &server_ip.to_string()])
+            .args(["-n", "5", "-w", "1000", &ip.to_string()])
             .output()
             .ok()?;
         let text = String::from_utf8_lossy(&output.stdout);
         let mut rtts = Vec::new();
         for token in text.split_whitespace() {
             if let Some(num) = token.strip_suffix("ms") {
-                if let Some(val) = num
+                if let Ok(val) = num
                     .trim_start_matches(['=', '<', 't', 'i', 'm', 'e', 'p', 's'])
                     .parse::<f64>()
-                    .ok()
                 {
                     rtts.push(val);
                 }
@@ -729,9 +779,25 @@ async fn probe_and_log_direct_vs_relays(
     })
     .await
     .ok()
-    .flatten();
+    .flatten()
+}
 
-    // 2. Discover community relays and probe top candidates with multi-ping stats
+#[cfg(all(target_os = "windows", feature = "windivert-redirect"))]
+async fn probe_and_log_direct_vs_relays(
+    server_ip: Ipv4Addr,
+    gateway_ip: Ipv4Addr,
+    net_logger: std::sync::Arc<crate::logging::NetTelemetryLogger>,
+) {
+    use crate::logging::{
+        BeforeAfterComparison, NetworkEventKind, NetworkTelemetryRecord, RouteStatusLabel,
+        RttSummary, SCHEMA_VERSION,
+    };
+    use crate::modes::proxy_probe::probe_single_proxy_stats;
+    use crate::route::scoring::{score_route, ScoringWeights};
+
+    let (wifi_gw_ms, direct_rtt_ms) =
+        tokio::join!(ping_median_ms(gateway_ip), ping_median_ms(server_ip),);
+
     let relays = tokio::task::spawn_blocking(|| {
         crate::registry::discover_relays(
             crate::registry::DEFAULT_REGISTRY_URL,
@@ -742,33 +808,50 @@ async fn probe_and_log_direct_vs_relays(
     })
     .await
     .unwrap_or_default();
-    let weights = ScoringWeights::default();
-    let mut best: Option<(
-        String,
-        crate::route::scoring::ProbeStats,
-        crate::route::scoring::RouteQualityScore,
-    )> = None;
 
-    for relay in relays.into_iter().take(6) {
+    let weights = ScoringWeights::default();
+    let mut handles = Vec::new();
+    for relay in relays {
         if let Ok(addr) = relay.addr.parse::<SocketAddrV4>() {
-            let stats = probe_single_proxy_stats(addr, 5, 1000).await;
-            let score = score_route(&stats, 0.0, &weights, direct_rtt_ms);
-            let is_better = best
-                .as_ref()
-                .map(|(_, _, b)| score.composite_score > b.composite_score)
-                .unwrap_or(true);
-            if is_better {
-                best = Some((format!("{} ({})", relay.node_id, relay.addr), stats, score));
-            }
+            let label = format!("{} ({})", relay.node_id, relay.addr);
+            let w = weights.clone();
+            handles.push(tokio::spawn(async move {
+                let stats = probe_single_proxy_stats(addr, 5, 1000).await;
+                let score = score_route(&stats, 0.0, &w, direct_rtt_ms);
+                (label, stats, score)
+            }));
         }
     }
 
-    if let Some((relay_label, stats, score)) = best {
+    let mut ranked = Vec::new();
+    for h in handles {
+        if let Ok(item) = h.await {
+            ranked.push(item);
+        }
+    }
+    ranked.sort_by(|a, b| b.2.composite_score.total_cmp(&a.2.composite_score));
+
+    if let Some((relay_label, stats, score)) = ranked.first() {
         let relay_med_ms = stats.median_us as f64 / 1000.0;
         let relay_jitter_ms = stats.jitter_us as f64 / 1000.0;
+        let top3_summary: Vec<String> = ranked
+            .iter()
+            .take(3)
+            .map(|(l, st, sc)| {
+                format!(
+                    "{}={:.1}ms(loss={:.0}%,sc={:.0})",
+                    l,
+                    st.median_us as f64 / 1000.0,
+                    st.packet_loss_pct,
+                    sc.composite_score
+                )
+            })
+            .collect();
         println!(
-            "[probe] Game server {server_ip}: direct_icmp={:?}ms | best_relay={relay_label} leg={relay_med_ms:.1}ms jitter={relay_jitter_ms:.1}ms loss={:.1}% score={:.1}/100",
-            direct_rtt_ms, stats.packet_loss_pct, score.composite_score
+            "[probe] Server {server_ip} | wifi_gw({gateway_ip})={:?}ms | direct={:?}ms | top3: {}",
+            wifi_gw_ms,
+            direct_rtt_ms,
+            top3_summary.join(" ; ")
         );
         net_logger.record(NetworkTelemetryRecord {
             schema_version: SCHEMA_VERSION,
@@ -777,7 +860,11 @@ async fn probe_and_log_direct_vs_relays(
             event: NetworkEventKind::BeforeAfterComparison,
             destination: server_ip.to_string(),
             server_tested: server_ip.to_string(),
-            route_used: relay_label,
+            route_used: format!(
+                "{relay_label} [wifi_gw={:?}ms; top3={}]",
+                wifi_gw_ms,
+                top3_summary.join(" | ")
+            ),
             protocol: "UDP".into(),
             rtt: Some(RttSummary {
                 min_ms: stats.min_us as f64 / 1000.0,

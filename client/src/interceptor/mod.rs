@@ -109,6 +109,7 @@ pub mod traits;
 pub mod windivert_handle;
 #[cfg(target_os = "windows")]
 pub mod windows;
+pub mod xbox_gateway;
 
 // Re-export the most-used types at the module root for ergonomics.
 pub use process_scanner::find_game_process;

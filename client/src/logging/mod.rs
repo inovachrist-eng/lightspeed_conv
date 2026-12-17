@@ -1,3 +1,4 @@
+#![allow(unused_imports)]
 //! Dual-stream structured local logging and network telemetry.
 //!
 //! Two independent JSONL streams with versioned schemas (`schema_version: 1`):

@@ -139,6 +139,14 @@ pub struct Cli {
     #[arg(long, value_name = "IP")]
     pub xbox_gateway: Option<std::net::Ipv4Addr>,
 
+    /// Windows Ethernet interface index facing the Xbox (default: 11).
+    #[arg(long, default_value_t = 11)]
+    pub xbox_if_idx: u32,
+
+    /// Local Wi-Fi router / uplink gateway IP for Wi-Fi vs ISP diagnostics (default: 192.168.1.1).
+    #[arg(long, value_name = "IP")]
+    pub gateway_ip: Option<std::net::Ipv4Addr>,
+
     /// Export local application and network JSONL logs into a single JSON bundle at PATH.
     #[arg(long, value_name = "PATH")]
     pub export_logs: Option<String>,
