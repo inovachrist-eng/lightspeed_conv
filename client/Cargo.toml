@@ -88,7 +88,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 pcap = { version = "2", optional = true }
 linfa = { version = "0.8", optional = true }
 linfa-linear = { version = "0.8", optional = true }
-ndarray = { version = "0.16", optional = true }
+ndarray = { version = "0.17", optional = true }
 bincode = { version = "1", optional = true }
 rand = "0.9"
 sys-locale = "0.3"
