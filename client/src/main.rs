@@ -645,7 +645,10 @@ async fn main() -> anyhow::Result<()> {
             || cli.diagnose
             || cli.status
             || cli.verify_game.is_some()
-            || cli.interception_mode.is_some();
+            || cli.interception_mode.is_some()
+            || cli.xbox_sniff
+            || cli.xbox_gateway.is_some()
+            || cli.export_logs.is_some();
         if !has_mode {
             info!("╔════════════════════════════════════════════╗");
             info!(
