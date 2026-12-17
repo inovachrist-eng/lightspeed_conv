@@ -1,15 +1,15 @@
-//! Active, fail-open Windows ICS Gateway for Xbox (`WinDivertLayer::Forward`).
+//! Active, fail-open Windows ICS Gateway v2 for Xbox (`WinDivertLayer::Forward`).
 //!
-//! Only tunnels the dynamically locked `PrimaryGameUdp` flow (e.g. Fortnite
-//! gameplay UDP) from the console (`192.168.137.32`), while immediately
-//! re-injecting everything else (Xbox Live 3074, Teredo 3544, DNS, DHCP,
-//! RFC1918, HTTPS) unchanged on the native Windows ICS path.
-//!
-//! Safety guarantees:
-//! - Automatic rotation when a match ends (> 15 s idle -> unlocks for Match 2).
-//! - Built-in do-no-harm starvation guard: if >= 40 packets are tunneled with
-//!   0 replies from the relay, automatically falls back to direct ICS.
-//! - Instant `Ctrl+C` fail-open: closes both WinDivert handles immediately.
+//! Improvements in v2:
+//! - Uses per-relay `path_token(relay_addr)` + `set_current_proxy(relay_addr)`.
+//! - Sends periodic 5-second UDP keepalives on the tunnel socket to keep the
+//!   relay session alive and continuously measure live `relay_rtt_ms`.
+//! - Windowed 10-second starvation guard (`window_out >= 50 && window_in == 0`)
+//!   that triggers immediate fail-open even mid-match, and resets on Match 2.
+//! - Fast primary game lock (30 packets at >= 15 pps) to minimize server-side
+//!   IP migration.
+//! - 512 KB UDP send/recv socket buffers for burst fluidity.
+//! - Full 10-second `NetTelemetryLogger` windows in `logs/network/net-*.jsonl`.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
@@ -52,6 +52,8 @@ pub struct XboxGatewayState {
     last_locked_activity: Option<Instant>,
     tunneled_out: u64,
     tunneled_in: u64,
+    window_out: u64,
+    window_in: u64,
     starved_bypass: bool,
     idle_unlock: Duration,
 }
@@ -63,6 +65,8 @@ impl XboxGatewayState {
             last_locked_activity: forced_server.map(|_| Instant::now()),
             tunneled_out: 0,
             tunneled_in: 0,
+            window_out: 0,
+            window_in: 0,
             starved_bypass: false,
             idle_unlock: Duration::from_secs(15),
         }
@@ -78,7 +82,22 @@ impl XboxGatewayState {
 
     pub fn record_relay_reply(&mut self) {
         self.tunneled_in += 1;
+        self.window_in += 1;
         self.starved_bypass = false;
+    }
+
+    /// Evaluate the 10-second window for mid-match relay starvation and reset window counters.
+    /// Returns `(window_out, window_in, triggered_bypass)`.
+    pub fn evaluate_window(&mut self) -> (u64, u64, bool) {
+        let w_out = self.window_out;
+        let w_in = self.window_in;
+        self.window_out = 0;
+        self.window_in = 0;
+        if w_out >= 50 && w_in == 0 {
+            self.starved_bypass = true;
+            return (w_out, w_in, true);
+        }
+        (w_out, w_in, false)
     }
 
     pub fn update_lock(&mut self, candidate: Option<SocketAddrV4>, now: Instant) {
@@ -88,6 +107,8 @@ impl XboxGatewayState {
                 self.last_locked_activity = None;
                 self.tunneled_out = 0;
                 self.tunneled_in = 0;
+                self.window_out = 0;
+                self.window_in = 0;
                 self.starved_bypass = false;
             }
         }
@@ -121,6 +142,7 @@ impl XboxGatewayState {
             if dst == locked {
                 self.last_locked_activity = Some(now);
                 self.tunneled_out += 1;
+                self.window_out += 1;
                 if self.tunneled_out >= 40 && self.tunneled_in == 0 {
                     self.starved_bypass = true;
                     return GatewayDecision::ReinjectDirect;
@@ -133,7 +155,7 @@ impl XboxGatewayState {
     }
 }
 
-/// Run the active fail-open Xbox/ICS gateway on Windows (`WinDivertLayer::Forward`).
+/// Run the active fail-open Xbox/ICS gateway v2 on Windows (`WinDivertLayer::Forward`).
 #[cfg(all(target_os = "windows", feature = "windivert-redirect"))]
 pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
     use std::net::UdpSocket;
@@ -144,26 +166,31 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
 
     use lightspeed_protocol::TunnelHeader;
 
-    use super::forward_sniff::{parse_ipv4_packet_meta, FlowAggregator};
+    use super::forward_sniff::{parse_ipv4_packet_meta, FlowAggregator, IpProto};
     use super::windivert_handle::OwnedHandle;
     use super::windows::build_capture_filter;
     use super::CapturePolicy;
     use crate::capture::windivert_redirect::{build_ipv4_udp_with_checksum, parse_ipv4_udp};
-    use crate::logging::{generate_session_id, AppEventKind, AppLogger};
+    use crate::logging::{
+        generate_session_id, AppEventKind, AppLogger, NetTelemetryLogger, NetworkEventKind,
+        NetworkTelemetryRecord, RouteStatusLabel, RttSummary, SCHEMA_VERSION,
+    };
     use crate::modes::proxy_probe::probe_single_proxy_stats;
     use crate::route::scoring::{score_route, ScoringWeights};
 
     let session_id = generate_session_id();
     let app_logger = AppLogger::new(
         &config.logs_base,
-        session_id,
+        session_id.clone(),
         true,
         true,
         5 * 1024 * 1024,
         10,
     );
+    let net_logger =
+        NetTelemetryLogger::new(&config.logs_base, session_id, true, 5 * 1024 * 1024, 10);
 
-    // 1. Resolve relay (explicit --proxy or best scored community relay)
+    // 1. Resolve relay (explicit --proxy or best scored community relay across all 8 relays)
     let relay_addr = if let Some(explicit) = config.proxy_addr {
         explicit
     } else {
@@ -190,6 +217,8 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("No reachable LightSpeed relay found; pass --proxy"))?
     };
 
+    // Set active proxy and start QUIC control-plane session registration
+    crate::session::set_current_proxy(relay_addr);
     #[cfg(feature = "quic")]
     crate::quic::ensure_registration(relay_addr, config.control_port, 1492);
 
@@ -201,7 +230,7 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
     };
     let filter = build_capture_filter(policy, &relay_addrs, None);
 
-    println!("Xbox/ICS Active Gateway (WinDivertLayer::Forward — fail-open on Ctrl+C)");
+    println!("Xbox/ICS Active Gateway v2 (WinDivertLayer::Forward — fail-open on Ctrl+C)");
     println!("  Console IP  : {}", config.host_ip);
     println!("  Xbox IfIdx  : {} (Ethernet)", config.xbox_if_idx);
     println!("  Relay       : {relay_addr}");
@@ -210,7 +239,7 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
     app_logger.record(
         AppEventKind::AppStart,
         Some(&format!(
-            "xbox_gateway host={} relay={} if_idx={}",
+            "xbox_gateway_v2 host={} relay={} if_idx={}",
             config.host_ip, relay_addr, config.xbox_if_idx
         )),
         None,
@@ -226,7 +255,12 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
     );
 
     let udp_sock = UdpSocket::bind("0.0.0.0:0")?;
-    udp_sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+    udp_sock.set_read_timeout(Some(Duration::from_millis(100)))?;
+    // 512 KB socket buffers prevent burst drops on high-action Fortnite moments
+    let sock_ref = socket2::SockRef::from(&udp_sock);
+    let _ = sock_ref.set_recv_buffer_size(512 * 1024);
+    let _ = sock_ref.set_send_buffer_size(512 * 1024);
+
     let udp_recv = udp_sock.try_clone()?;
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -245,12 +279,16 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
 
     let state = Arc::new(Mutex::new(XboxGatewayState::new(config.forced_server)));
     let tunneled_in_count = Arc::new(AtomicU64::new(0));
+    let relay_rtt_us = Arc::new(AtomicU64::new(0));
+    let keepalive_sent_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
     // Inbound relay -> Xbox Ethernet injection thread
     let stop_in = Arc::clone(&stop);
     let wd_inj_in = Arc::clone(&wd_inject);
     let state_in = Arc::clone(&state);
     let in_count_bg = Arc::clone(&tunneled_in_count);
+    let rtt_bg = Arc::clone(&relay_rtt_us);
+    let ka_sent_bg = Arc::clone(&keepalive_sent_at);
     let xbox_if = config.xbox_if_idx;
     let host_ip = config.host_ip;
 
@@ -260,6 +298,12 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
             if let Ok((n, _from)) = udp_recv.recv_from(&mut rbuf) {
                 if let Ok((hdr, payload)) = TunnelHeader::decode_with_payload(&rbuf[..n]) {
                     if hdr.is_keepalive() {
+                        if let Ok(guard) = ka_sent_bg.lock() {
+                            if let Some(sent_at) = *guard {
+                                rtt_bg
+                                    .store(sent_at.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            }
+                        }
                         continue;
                     }
                     let src_srv = hdr.orig_src_addr();
@@ -282,10 +326,29 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
     let mut buf = vec![0u8; 65535];
     let mut seq: u16 = 0;
     let mut last_log = Instant::now();
+    let mut last_keepalive = Instant::now() - Duration::from_secs(5);
     let mut tunneled_out: u64 = 0;
     let mut reinjected_direct: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
+        // Periodic 5-second UDP keepalive on the tunnel socket (keeps NAT + relay session alive + measures RTT)
+        let now_ka = Instant::now();
+        if now_ka.saturating_duration_since(last_keepalive) >= Duration::from_secs(5) {
+            last_keepalive = now_ka;
+            let token = active_relay_token(relay_addr);
+            let ts_us = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u32;
+            let ka = TunnelHeader::keepalive(seq, ts_us)
+                .with_session_token(token)
+                .encode_to_array();
+            if let Ok(mut guard) = keepalive_sent_at.lock() {
+                *guard = Some(now_ka);
+            }
+            let _ = udp_sock.send_to(&ka, relay_addr);
+        }
+
         match wd_divert.recv(&mut buf) {
             Ok((len, addr)) => {
                 let now = Instant::now();
@@ -296,11 +359,25 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
                     agg.observe(meta, now);
                 }
 
+                // Fast lock: 30+ packets at >= 15 pps on public UDP high port
                 let candidate = agg
-                    .pair_primary_flows()
+                    .summarize()
                     .into_iter()
-                    .find(|p| p.active_recently)
-                    .map(|p| p.remote);
+                    .find(|s| {
+                        s.proto == IpProto::Udp
+                            && s.packets >= 30
+                            && s.pps >= 15.0
+                            && (60.0..=1200.0).contains(&s.avg_payload)
+                            && s.dst
+                                .parse::<SocketAddrV4>()
+                                .map(|d| {
+                                    is_public_ipv4(*d.ip())
+                                        && !XBOX_INFRA_DENYLIST_PORTS.contains(&d.port())
+                                        && !relay_addrs.contains(d.ip())
+                                })
+                                .unwrap_or(false)
+                    })
+                    .and_then(|s| s.dst.parse::<SocketAddrV4>().ok());
 
                 let decision = if let Some((src, dst, payload)) = parse_ipv4_udp(&buf[..len]) {
                     let dec = {
@@ -314,7 +391,7 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_micros() as u32;
-                        let token = crate::session::session_token();
+                        let token = active_relay_token(relay_addr);
                         let pkt = TunnelHeader::new(seq, ts_us, src, dst)
                             .with_session_token(token)
                             .encode_with_payload(payload);
@@ -338,21 +415,83 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
 
                 if now.saturating_duration_since(last_log) >= Duration::from_secs(10) {
                     last_log = now;
-                    let locked = state.lock().ok().and_then(|s| s.locked_server());
-                    let starved = state.lock().map(|s| s.is_starved_bypass()).unwrap_or(false);
+                    let (locked, starved, w_out, w_in) = {
+                        let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                        let (wo, wi, _) = st.evaluate_window();
+                        (st.locked_server(), st.is_starved_bypass(), wo, wi)
+                    };
+                    let w_ratio = if w_out > 0 {
+                        w_in as f64 / w_out as f64
+                    } else {
+                        0.0
+                    };
+                    let ka_rtt_ms = relay_rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
+                    let token_ok = active_relay_token(relay_addr) != 0;
+
                     println!(
-                        "[gateway] locked={:?} | tunneled_out={} tunneled_in={} direct={} starved_bypass={}",
+                        "[gateway] locked={:?} | wOut={} wIn={} ratio={:.0}% | kaRtt={:.1}ms token={} starved={} | total_out={} total_in={} direct={}",
                         locked,
+                        w_out,
+                        w_in,
+                        w_ratio * 100.0,
+                        ka_rtt_ms,
+                        token_ok,
+                        starved,
                         tunneled_out,
                         tunneled_in_count.load(Ordering::Relaxed),
-                        reinjected_direct,
-                        starved
+                        reinjected_direct
                     );
+
                     app_logger.record(
                         AppEventKind::ResourceSample,
                         Some("xbox_gateway_tick"),
                         None,
                     );
+                    net_logger.record(NetworkTelemetryRecord {
+                        schema_version: SCHEMA_VERSION,
+                        timestamp: String::new(),
+                        session_id: String::new(),
+                        event: NetworkEventKind::RouteTest,
+                        destination: locked
+                            .map(|l| l.to_string())
+                            .unwrap_or_else(|| "none".to_string()),
+                        server_tested: locked
+                            .map(|l| l.ip().to_string())
+                            .unwrap_or_else(|| "none".to_string()),
+                        route_used: format!(
+                            "gateway-v2(relay={},wOut={},wIn={},ratio={:.2},token={},starved={},direct={})",
+                            relay_addr, w_out, w_in, w_ratio, token_ok, starved, reinjected_direct
+                        ),
+                        protocol: "UDP".into(),
+                        rtt: if ka_rtt_ms > 0.0 {
+                            Some(RttSummary {
+                                min_ms: ka_rtt_ms,
+                                avg_ms: ka_rtt_ms,
+                                median_ms: ka_rtt_ms,
+                                p90_ms: ka_rtt_ms,
+                                p95_ms: ka_rtt_ms,
+                                max_ms: ka_rtt_ms,
+                            })
+                        } else {
+                            None
+                        },
+                        jitter_ms: 0.0,
+                        packet_loss_percent: 0.0,
+                        test_duration_ms: 10_000,
+                        packets_sent: w_out,
+                        packets_received: w_in,
+                        connect_time_ms: None,
+                        route_status: if starved {
+                            RouteStatusLabel::Unstable
+                        } else if w_out > 0 && w_ratio >= 0.4 {
+                            RouteStatusLabel::Optimal
+                        } else if w_out > 0 && w_in > 0 {
+                            RouteStatusLabel::Stable
+                        } else {
+                            RouteStatusLabel::Degraded
+                        },
+                        comparison: None,
+                    });
                 }
             }
             Err(_) => break,
@@ -366,12 +505,22 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
     app_logger.record(
         AppEventKind::AppStop,
         Some(&format!(
-            "xbox_gateway_stop tunneled_out={tunneled_out} tunneled_in={} direct={reinjected_direct}",
+            "xbox_gateway_v2_stop tunneled_out={tunneled_out} tunneled_in={} direct={reinjected_direct}",
             tunneled_in_count.load(Ordering::Relaxed)
         )),
         None,
     );
     Ok(())
+}
+
+#[cfg(all(target_os = "windows", feature = "windivert-redirect"))]
+fn active_relay_token(relay_addr: SocketAddrV4) -> u32 {
+    let t = crate::session::path_token(relay_addr);
+    if t != 0 {
+        t
+    } else {
+        crate::session::session_token()
+    }
 }
 
 #[cfg(not(all(target_os = "windows", feature = "windivert-redirect")))]
@@ -392,7 +541,6 @@ mod tests {
         let now = Instant::now();
         let relays = [Ipv4Addr::new(95, 179, 164, 138)];
 
-        // Xbox Live 3074 & Teredo 3544 => always direct
         assert_eq!(
             st.decide_outbound(
                 SocketAddrV4::new(Ipv4Addr::new(20, 201, 216, 6), 3544),
@@ -409,7 +557,6 @@ mod tests {
             ),
             GatewayDecision::ReinjectDirect
         );
-        // Locked Fortnite server => Tunnel
         assert_eq!(
             st.decide_outbound(
                 SocketAddrV4::new(Ipv4Addr::new(18, 168, 53, 149), 9039),
@@ -431,11 +578,46 @@ mod tests {
                 GatewayDecision::Tunnel(srv)
             );
         }
-        // 40th packet with 0 replies -> automatic fail-open to direct ICS
         assert_eq!(
             st.decide_outbound(srv, &[], now),
             GatewayDecision::ReinjectDirect
         );
         assert!(st.is_starved_bypass());
+    }
+
+    #[test]
+    fn windowed_starvation_triggers_mid_match_and_resets_on_new_match() {
+        let srv1 = SocketAddrV4::new(Ipv4Addr::new(18, 168, 53, 149), 9039);
+        let srv2 = SocketAddrV4::new(Ipv4Addr::new(18, 168, 42, 133), 9032);
+        let mut st = XboxGatewayState::new(Some(srv1));
+        let t0 = Instant::now();
+
+        // Healthy start: 10 packets out, 10 replies in
+        for _ in 0..10 {
+            assert_eq!(
+                st.decide_outbound(srv1, &[], t0),
+                GatewayDecision::Tunnel(srv1)
+            );
+            st.record_relay_reply();
+        }
+        let (_, _, triggered) = st.evaluate_window();
+        assert!(!triggered);
+
+        // Mid-match blackout: 55 packets out, 0 replies in -> windowed fail-open triggers!
+        for _ in 0..55 {
+            assert_eq!(
+                st.decide_outbound(srv1, &[], t0),
+                GatewayDecision::Tunnel(srv1)
+            );
+        }
+        let (wo, wi, triggered) = st.evaluate_window();
+        assert_eq!((wo, wi, triggered), (55, 0, true));
+        assert!(st.is_starved_bypass());
+
+        // Match 2 after > 15s idle -> lock rotates cleanly and bypass resets
+        let t_next = t0 + Duration::from_secs(20);
+        st.update_lock(Some(srv2), t_next);
+        assert_eq!(st.locked_server(), Some(srv2));
+        assert!(!st.is_starved_bypass());
     }
 }
