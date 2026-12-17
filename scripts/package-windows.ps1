@@ -95,9 +95,25 @@ target=x86_64-pc-windows-msvc
 Compress-Archive -Path $PkgDir -DestinationPath $ZipPath -CompressionLevel Optimal
 
 # Update live local folder in-place (preserves config/, logs/, and loaded WinDivert64.sys)
-New-Item -ItemType Directory -Force -Path $LiveDir | Out-Null
-Copy-Item (Join-Path $PkgDir "lightspeed.exe") (Join-Path $LiveDir "lightspeed.exe") -Force
-Copy-Item (Join-Path $PkgDir "VERSION.txt") (Join-Path $LiveDir "VERSION.txt") -Force
+foreach ($sub in @("config", "logs\application", "logs\network", "data")) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $LiveDir $sub) | Out-Null
+}
+foreach ($f in @("lightspeed.exe", "lightspeed-gui.exe", "WinDivert.dll", "LICENSE.windivert", "VERSION.txt", "README.md", "CHANGELOG.md", "LICENSE")) {
+    $src = Join-Path $PkgDir $f
+    if (Test-Path $src) {
+        Copy-Item $src (Join-Path $LiveDir $f) -Force
+    }
+}
+$exampleSrc = Join-Path $PkgDir "config\lightspeed.example.toml"
+$exampleDst = Join-Path $LiveDir "config\lightspeed.example.toml"
+if ((Test-Path $exampleSrc) -and -not (Test-Path $exampleDst)) {
+    Copy-Item $exampleSrc $exampleDst
+}
+try {
+    Copy-Item (Join-Path $PkgDir "WinDivert64.sys") (Join-Path $LiveDir "WinDivert64.sys") -Force -ErrorAction Stop
+} catch {
+    Write-Warning "WinDivert64.sys is currently loaded by Windows; keeping existing driver file."
+}
 
 # Generate SHA-256 checksum
 $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
