@@ -84,7 +84,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Download Windows ZIP artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: LightSpeed-Windows-x86_64
           path: dist-windows
