@@ -17,6 +17,59 @@ use crate::route::{destination, ProxyHealth, ProxyNode, RouteSelector, SelectedR
 /// with no registry entry uses `"unknown"`.
 pub type ProbeCandidate = (String, String, String);
 
+/// Probe a single proxy with `num_pings` keepalives and return full [`ProbeStats`]
+/// (min/avg/median/P90/P95/max RTT, jitter, packet loss %).
+pub async fn probe_single_proxy_stats(
+    addr: SocketAddrV4,
+    num_pings: usize,
+    timeout_ms: u64,
+) -> crate::route::scoring::ProbeStats {
+    use lightspeed_protocol::TunnelHeader;
+    use tokio::net::UdpSocket;
+
+    let started = std::time::Instant::now();
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0").await else {
+        return crate::route::scoring::ProbeStats::from_rtts(num_pings, &[], 0);
+    };
+    let mut rtts = Vec::with_capacity(num_pings);
+
+    for seq in 0..num_pings as u16 {
+        let send_time = std::time::Instant::now();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u32;
+
+        let header =
+            TunnelHeader::keepalive(seq, ts).with_session_token(crate::session::session_token());
+        let packet = header.encode_to_array();
+
+        if socket.send_to(&packet, addr).await.is_err() {
+            continue;
+        }
+
+        let mut buf = [0u8; 128];
+        if let Ok(Ok((len, _))) = tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            socket.recv_from(&mut buf),
+        )
+        .await
+        {
+            if TunnelHeader::decode(&buf[..len]).is_ok() {
+                rtts.push(send_time.elapsed().as_micros() as u64);
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    crate::route::scoring::ProbeStats::from_rtts(
+        num_pings,
+        &rtts,
+        started.elapsed().as_millis() as u64,
+    )
+}
+
 /// Probe a single proxy by sending keepalive packets and measuring RTT.
 ///
 /// Sends `num_pings` keepalive packets and returns the **median** RTT in

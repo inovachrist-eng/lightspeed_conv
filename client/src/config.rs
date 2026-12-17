@@ -35,6 +35,62 @@ pub struct Config {
     /// Interception backend selection settings.
     #[serde(default)]
     pub interception: InterceptionConfig,
+
+    /// Dual-stream local logging & network telemetry settings.
+    #[serde(default)]
+    pub logging: LoggingConfig,
+}
+
+/// Dual-stream local logging configuration (`logs/application/` and `logs/network/`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoggingConfig {
+    /// Enable application/system JSONL logs.
+    #[serde(default = "default_true_logging")]
+    pub app_logs_enabled: bool,
+    /// Enable network telemetry JSONL logs.
+    #[serde(default = "default_true_logging")]
+    pub network_logs_enabled: bool,
+    /// Collect host resource snapshots (uptime, best-effort RAM/threads).
+    #[serde(default = "default_true_logging")]
+    pub collect_resources: bool,
+    /// Max size per JSONL file in bytes before automatic rotation (default 5 MiB).
+    #[serde(default = "default_max_log_bytes")]
+    pub max_file_bytes: u64,
+    /// Max rotated JSONL files kept per stream (default 10).
+    #[serde(default = "default_max_log_files")]
+    pub max_files: usize,
+    /// Base directory for `application/` and `network/` log streams.
+    #[serde(default = "default_logs_dir")]
+    pub base_dir: String,
+}
+
+fn default_true_logging() -> bool {
+    true
+}
+
+fn default_max_log_bytes() -> u64 {
+    5 * 1024 * 1024
+}
+
+fn default_max_log_files() -> usize {
+    10
+}
+
+fn default_logs_dir() -> String {
+    "logs".to_string()
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            app_logs_enabled: true,
+            network_logs_enabled: true,
+            collect_resources: true,
+            max_file_bytes: default_max_log_bytes(),
+            max_files: default_max_log_files(),
+            base_dir: default_logs_dir(),
+        }
+    }
 }
 
 /// General application settings.

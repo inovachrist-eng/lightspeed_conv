@@ -77,6 +77,7 @@ pub(crate) mod clock;
 pub(crate) mod config;
 pub(crate) mod error;
 pub mod latency;
+pub mod logging;
 pub(crate) mod ml;
 pub(crate) mod modes;
 pub mod paths;

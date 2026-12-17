@@ -205,6 +205,35 @@ pub fn build_ipv4_udp(src: SocketAddrV4, dst: SocketAddrV4, payload: &[u8]) -> V
     pkt
 }
 
+/// Build a raw IPv4+UDP packet with BOTH a valid IPv4 header checksum AND a
+/// valid RFC 768 UDP checksum (including the IPv4 pseudo-header).
+///
+/// Required when injecting reply packets out an Ethernet interface toward a
+/// console (e.g. Xbox behind Windows ICS) where NIC checksum offload may not
+/// populate a zeroed UDP checksum.
+pub fn build_ipv4_udp_with_checksum(
+    src: SocketAddrV4,
+    dst: SocketAddrV4,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut pkt = build_ipv4_udp(src, dst, payload);
+    let udp_len = (8 + payload.len()) as u16;
+
+    // RFC 768 IPv4 pseudo-header: src_ip (4) + dst_ip (4) + zero (1) + proto=17 (1) + udp_len (2)
+    let mut pseudo = Vec::with_capacity(12 + usize::from(udp_len));
+    pseudo.extend_from_slice(&src.ip().octets());
+    pseudo.extend_from_slice(&dst.ip().octets());
+    pseudo.push(0);
+    pseudo.push(17);
+    pseudo.extend_from_slice(&udp_len.to_be_bytes());
+    pseudo.extend_from_slice(&pkt[20..]);
+
+    let csum = internet_checksum(&pseudo);
+    let csum = if csum == 0 { 0xFFFF } else { csum };
+    pkt[26..28].copy_from_slice(&csum.to_be_bytes());
+    pkt
+}
+
 /// One's-complement checksum over `data` (RFC 1071).
 fn internet_checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;

@@ -14,6 +14,7 @@ pub mod failover;
 pub mod multipath;
 pub mod regions;
 pub mod relay_choice;
+pub mod scoring;
 pub mod selector;
 pub mod server_location;
 

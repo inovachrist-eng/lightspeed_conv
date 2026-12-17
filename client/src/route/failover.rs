@@ -24,6 +24,8 @@ pub struct FailoverConfig {
     pub retry_cooldown: Duration,
     /// Maximum failover attempts before giving up.
     pub max_attempts: usize,
+    /// Consecutive degraded quality windows required before quality-triggered failover.
+    pub min_degraded_windows: u32,
 }
 
 impl Default for FailoverConfig {
@@ -34,6 +36,7 @@ impl Default for FailoverConfig {
             loss_threshold_pct: 5.0,
             retry_cooldown: Duration::from_secs(30),
             max_attempts: 3,
+            min_degraded_windows: 3,
         }
     }
 }
@@ -44,6 +47,8 @@ pub struct FailoverState {
     pub active_proxy: Option<ProxyNode>,
     /// Number of consecutive keepalive misses.
     pub keepalive_misses: u32,
+    /// Number of consecutive windows exceeding latency or packet loss thresholds.
+    pub degraded_windows: u32,
     /// Number of failover attempts made.
     pub failover_count: usize,
     /// When the last failover occurred.
@@ -60,6 +65,7 @@ impl FailoverState {
         Self {
             active_proxy: None,
             keepalive_misses: 0,
+            degraded_windows: 0,
             failover_count: 0,
             last_failover: None,
             failed_proxies: vec![],
@@ -77,9 +83,20 @@ impl FailoverState {
         self.keepalive_misses = 0;
     }
 
-    /// Check if failover should be triggered.
+    /// Record one quality observation window (RTT in microseconds and packet loss %).
+    /// Distinguishes transient spikes from persistent degradation.
+    pub fn record_quality(&mut self, rtt_us: u64, loss_pct: f64) {
+        if rtt_us > self.config.latency_threshold_us || loss_pct > self.config.loss_threshold_pct {
+            self.degraded_windows += 1;
+        } else {
+            self.degraded_windows = 0;
+        }
+    }
+
+    /// Check if failover should be triggered (keepalive loss OR persistent quality degradation).
     pub fn should_failover(&self) -> bool {
         self.keepalive_misses >= self.config.max_keepalive_misses
+            || self.degraded_windows >= self.config.min_degraded_windows
     }
 
     /// Check if more failover attempts are allowed.

@@ -1,7 +1,10 @@
 # Rust build artifacts
 /target/
+dist-windows/
 client/target/
+dist-windows/
 proxy/target/
+dist-windows/
 
 # Local Cargo config — contains machine-specific paths (e.g. Npcap lib path on Windows)
 # See .cargo/config.toml.example for setup instructions

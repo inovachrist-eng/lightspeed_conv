@@ -119,6 +119,30 @@ pub struct Cli {
     #[arg(long, value_name = "MODE")]
     pub interception_mode: Option<String>,
 
+    /// Passive read-only capture of Xbox/console traffic on WinDivert NetworkForward (no packet modification).
+    #[arg(long, default_value_t = false)]
+    pub xbox_sniff: bool,
+
+    /// IPv4 address of the Xbox behind Windows ICS (default: 192.168.137.32).
+    #[arg(long, value_name = "IP")]
+    pub xbox_ip: Option<std::net::Ipv4Addr>,
+
+    /// Duration in seconds for --xbox-sniff passive capture (default: 30).
+    #[arg(long, default_value_t = 30)]
+    pub sniff_seconds: u64,
+
+    /// Optional Windows interface index (ifIdx) for --xbox-sniff.
+    #[arg(long, value_name = "IDX")]
+    pub sniff_if_idx: Option<u32>,
+
+    /// Target console IPv4 address for Windows ICS gateway mode (use --dry-run first to inspect filter).
+    #[arg(long, value_name = "IP")]
+    pub xbox_gateway: Option<std::net::Ipv4Addr>,
+
+    /// Export local application and network JSONL logs into a single JSON bundle at PATH.
+    #[arg(long, value_name = "PATH")]
+    pub export_logs: Option<String>,
+
     /// Disable the do-no-harm bypass gate: always tunnel through the relay.
     /// This is the complete rollback; it matches the behaviour before the gate.
     #[arg(long, default_value_t = false)]

@@ -687,6 +687,76 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // ── --export-logs ─────────────────────────────────────────────
+    if let Some(ref output_path) = cli.export_logs {
+        let logs_root = std::path::PathBuf::from(&config.logging.base_dir);
+        let out = std::path::PathBuf::from(output_path);
+        let summary = lightspeed_client::logging::export_logs_bundle(&logs_root, &out)?;
+        println!(
+            "Exported {} application events and {} network events to {}",
+            summary.app_records, summary.network_records, summary.output_path
+        );
+        return Ok(());
+    }
+
+    // ── --xbox-sniff (passive read-only NetworkForward capture) ───
+    if cli.xbox_sniff {
+        let host_ip = cli.xbox_ip.unwrap_or(Ipv4Addr::new(192, 168, 137, 32));
+        let sniff_cfg = interceptor::forward_sniff::ForwardSniffConfig {
+            host_ip,
+            duration_secs: cli.sniff_seconds,
+            if_idx: cli.sniff_if_idx,
+            output_jsonl: Some(
+                std::path::PathBuf::from(&config.logging.base_dir)
+                    .join("network")
+                    .join("xbox-sniff.jsonl"),
+            ),
+        };
+        let filter =
+            interceptor::forward_sniff::build_forward_sniff_filter(host_ip, cli.sniff_if_idx);
+        println!("Xbox/ICS passive capture (WinDivert NetworkForward SNIFF — read-only)");
+        println!("  Host IP   : {host_ip}");
+        println!("  Duration  : {} s", cli.sniff_seconds);
+        println!("  Filter    : {filter}");
+        let summaries = interceptor::forward_sniff::run_forward_sniff(&sniff_cfg)?;
+        println!("Observed {} flows:", summaries.len());
+        for s in summaries.iter().take(20) {
+            println!(
+                "  {:?} {} -> {} | pkts={} pps={:.1} avg={}B class={:?}",
+                s.proto, s.src, s.dst, s.packets, s.pps, s.avg_payload as u64, s.class
+            );
+        }
+        return Ok(());
+    }
+
+    // ── --xbox-gateway (Windows ICS gateway inspection / dry-run) ─
+    if let Some(xbox_ip) = cli.xbox_gateway {
+        let policy = interceptor::CapturePolicy::ForwardHost {
+            host_ip: xbox_ip,
+            port_lo: 1024,
+            port_hi: 65535,
+        };
+        #[cfg(target_os = "windows")]
+        let filter = interceptor::windows::build_capture_filter(policy, &[], None);
+        #[cfg(not(target_os = "windows"))]
+        let filter = format!("udp and ip.SrcAddr == {xbox_ip} (Windows-only NetworkForward)");
+
+        println!("Xbox/ICS Gateway Mode (WinDivertLayer::NetworkForward)");
+        println!("  Console IP : {xbox_ip}");
+        println!("  Policy     : {policy:?}");
+        println!("  Filter     : {filter}");
+        println!(
+            "  Exclusions : DNS(53), DHCP(67-68), NetBIOS(137-139), SSDP(1900), XboxLive(3074), Teredo(3544), mDNS(5353), RFC1918"
+        );
+        println!("  Fail-open  : immediate handle close restores native Windows ICS");
+        if cli.dry_run {
+            println!("  [dry-run] No WinDivert handle opened.");
+            return Ok(());
+        }
+        println!("  Tip: run `--xbox-sniff --xbox-ip {xbox_ip}` first during a live Fortnite match to validate ICS NAT mapping before active redirection.");
+        return Ok(());
+    }
+
     // ── --list-games ──────────────────────────────────────────────
     if cli.list_games {
         let builtins: Vec<String> = games::all_games()

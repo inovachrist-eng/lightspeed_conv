@@ -122,6 +122,36 @@ fn log_multipath_stats() {
     tracing::info!(stats = %lines.join(", "), "multipath path win rates");
 }
 
+/// Spawn the continuous re-routing loop with a live shutdown handle (fixes AUD-02).
+///
+/// Unlike [`spawn`], this keeps `shutdown_tx` alive and returns it to the caller
+/// so continuous re-routing actually runs until the caller signals `true`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_managed(
+    engine: Arc<Mutex<LightSpeedEngine>>,
+    candidates: Vec<ProbeCandidate>,
+    data_port: u16,
+    control_port: u16,
+    game_server: SocketAddrV4,
+    strategy: String,
+    max_paths: u8,
+    path_mtu_cap: usize,
+) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let handle = tokio::spawn(run(
+        engine,
+        candidates,
+        data_port,
+        control_port,
+        game_server,
+        strategy,
+        max_paths,
+        path_mtu_cap,
+        shutdown,
+    ));
+    (shutdown_tx, handle)
+}
+
 /// Spawn the continuous re-routing loop for an adopted live mode.
 ///
 /// Same construction and same first-tick behaviour as the shipped caller: the

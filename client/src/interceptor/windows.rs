@@ -172,6 +172,15 @@ pub fn destination_is_excluded(dst: SocketAddrV4, relay_addrs: &[Ipv4Addr]) -> b
         || !super::process_scanner::is_public_ipv4(*dst.ip())
 }
 
+/// Strict exclusion gate for forwarded Xbox/ICS traffic: never tunnels DNS,
+/// DHCP, NetBIOS, SSDP, Xbox Live (3074), Teredo (3544), mDNS, relay IPs,
+/// or non-public destinations.
+pub fn destination_is_excluded_for_xbox(dst: SocketAddrV4, relay_addrs: &[Ipv4Addr]) -> bool {
+    super::forward_sniff::XBOX_INFRA_DENYLIST_PORTS.contains(&dst.port())
+        || relay_addrs.contains(dst.ip())
+        || !super::process_scanner::is_public_ipv4(*dst.ip())
+}
+
 /// Whether `dst` is a relay the session is currently allowed to use.
 ///
 /// The capture filter is built once, from the relay chosen at start time. Relay
@@ -258,6 +267,29 @@ pub fn build_capture_filter(
     relay_addrs: &[Ipv4Addr],
     capture_tcp_ports: Option<(u16, u16)>,
 ) -> String {
+    if let CapturePolicy::ForwardHost {
+        host_ip,
+        port_lo,
+        port_hi,
+    } = policy
+    {
+        let mut filter = format!("udp and ip.SrcAddr == {host_ip}");
+        if port_lo == port_hi {
+            filter.push_str(&format!(" and udp.DstPort == {port_lo}"));
+        } else {
+            filter.push_str(&format!(
+                " and udp.DstPort >= {port_lo} and udp.DstPort <= {port_hi}"
+            ));
+        }
+        for port in super::forward_sniff::XBOX_INFRA_DENYLIST_PORTS {
+            filter.push_str(&format!(" and udp.DstPort != {port}"));
+        }
+        for addr in relay_addrs {
+            filter.push_str(&format!(" and ip.DstAddr != {addr}"));
+        }
+        return filter;
+    }
+
     let mut filter = String::from("udp and outbound");
     if let CapturePolicy::PortRange { lo, hi } = policy {
         if lo == hi {
@@ -297,6 +329,14 @@ pub fn build_capture_filter(
 /// shadow-direct handle: same capture scope and the same relay exclusions,
 /// mirrored to the reply direction.
 fn build_shadow_filter(policy: CapturePolicy, relay_addrs: &[Ipv4Addr]) -> String {
+    if let CapturePolicy::ForwardHost { host_ip, .. } = policy {
+        let mut filter = format!("udp and ip.DstAddr == {host_ip}");
+        for addr in relay_addrs {
+            filter.push_str(&format!(" and ip.SrcAddr != {addr}"));
+        }
+        return filter;
+    }
+
     let mut filter = String::from("udp and inbound");
     if let CapturePolicy::PortRange { lo, hi } = policy {
         if lo == hi {
@@ -1012,7 +1052,7 @@ fn build_attributor(
                 unmatched_ports: Vec::new(),
             }))
         }
-        CapturePolicy::PortRange { .. } => {
+        CapturePolicy::PortRange { .. } | CapturePolicy::ForwardHost { .. } => {
             let mut ports = PortAttributor::new(process_names.to_vec(), detection_pid, now);
             ports.seed(seeds, now);
             Attributor::Ports(Box::new(ports))
@@ -1147,7 +1187,7 @@ impl TrafficInterceptor for WinDivertInterceptor {
                 .process_names
                 .iter()
                 .find_map(|name| crate::interceptor::process_scanner::find_pid_by_name(name)),
-            CapturePolicy::ProcessAll => None,
+            CapturePolicy::ProcessAll | CapturePolicy::ForwardHost { .. } => None,
         };
         match (policy, detection_pid) {
             (CapturePolicy::PortRange { .. }, Some(pid)) => tracing::info!(
@@ -1166,7 +1206,7 @@ impl TrafficInterceptor for WinDivertInterceptor {
                  are gated on the hosting-network rule only until it starts",
                 config.process_names
             ),
-            (CapturePolicy::ProcessAll, _) => {}
+            (CapturePolicy::ProcessAll | CapturePolicy::ForwardHost { .. }, _) => {}
         }
 
         // Open intercept handle (captures matching outbound packets).

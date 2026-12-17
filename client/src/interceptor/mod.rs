@@ -89,6 +89,7 @@
 
 pub mod bypass;
 pub mod flows;
+pub mod forward_sniff;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -370,6 +371,13 @@ pub enum CapturePolicy {
     /// Capture one UDP destination-port range, inclusive: the built-in game
     /// path, unchanged.
     PortRange { lo: u16, hi: u16 },
+    /// Capture forwarded UDP traffic from a console/host behind Windows ICS
+    /// on `WinDivertLayer::NetworkForward`.
+    ForwardHost {
+        host_ip: std::net::Ipv4Addr,
+        port_lo: u16,
+        port_hi: u16,
+    },
 }
 
 /// Derive the capture policy from a config: the ONE place this happens.
