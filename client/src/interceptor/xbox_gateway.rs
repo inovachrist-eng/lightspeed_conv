@@ -265,15 +265,28 @@ pub fn run_xbox_gateway(config: &XboxGatewayConfig) -> anyhow::Result<()> {
         )
         .unwrap_or_default();
         let weights = ScoringWeights::default();
-        for r in relays {
-            if let Ok(addr) = r.addr.parse::<SocketAddrV4>() {
-                let stats = rt.block_on(probe_single_proxy_stats(addr, 5, 1000));
-                let sc = score_route(&stats, 0.0, &weights, None);
-                if sc.composite_score > 0.0 {
-                    ranked_relays.push((addr, sc.composite_score));
+        tokio::task::block_in_place(|| {
+            rt.block_on(async {
+                let mut handles = Vec::new();
+                for r in relays {
+                    if let Ok(addr) = r.addr.parse::<SocketAddrV4>() {
+                        let w = weights.clone();
+                        handles.push(tokio::spawn(async move {
+                            let stats = probe_single_proxy_stats(addr, 5, 1000).await;
+                            let sc = score_route(&stats, 0.0, &w, None);
+                            (addr, sc.composite_score)
+                        }));
+                    }
                 }
-            }
-        }
+                for h in handles {
+                    if let Ok((addr, score)) = h.await {
+                        if score > 0.0 {
+                            ranked_relays.push((addr, score));
+                        }
+                    }
+                }
+            });
+        });
         ranked_relays.sort_by(|a, b| b.1.total_cmp(&a.1));
     }
 
